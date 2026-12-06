@@ -31,7 +31,7 @@ import http.client
 import urllib.error
 import urllib.request
 
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 HOME = pathlib.Path.home()
 CDUO = pathlib.Path(os.environ.get("CDUO_HOME", str(HOME / ".cduo")))
 CONFIG = CDUO / "config.json"
@@ -67,6 +67,13 @@ WEEKLY_TIGHT = 80            # 周额度用到这个百分比：不再预热、�
 ETA_SOON = 60 * 60           # 预计这么久之内用完，才在菜单栏标题上显示时间、发提醒
 SOFT_KINDS = ("network", "server", "denied", "ratelimit")   # 这几类读不到额度的错误常常是偶发的
 SOFT_STALE = 15 * 60         # 只失败了一次、上次读到的数又不超过这么久：照常显示，不报错
+SWITCH_WAIT = 30             # 换号前最多等 Claude 自己停下这么久，之后打断还在跑的任务、换号后续上
+TOOL_WAIT = 30               # 有工具正执行到一半（比如一条命令）时，再多等这么久
+LIMIT_USER_IDLE = 8          # 撞额度后自动换号：只等你这么多秒没碰键盘鼠标，免得吞掉正在打的字
+QUIET_LEFT = 45              # 安静时提前换：当前号剩余低于这个百分比、目标号剩余不低于它
+QUIET_CLAUDE_IDLE = 10 * 60  # 安静时提前换：桌面版的会话这么久没写记录
+QUIET_AWAY = 5 * 60          # 安静时提前换：你这么久没碰键盘鼠标（锁屏也算）
+RUNNING_WINDOW = 120         # 这一轮没结束、记录又在这么久内写过，才算「还在跑」
 
 DEFAULT_CONFIG = {
     "claude_bin": None,
@@ -80,6 +87,8 @@ DEFAULT_CONFIG = {
     "work_hours": None,              # {"start":"10:00","end":"01:00"}，只用于显示；active_hours 由它推出
     "pin_org": True,                 # 换号时强制进入该账号的主组织（如 Premium Seat）
     "auto_resume": True,             # 任务被额度打断后，换号（或额度刷新）时自动发一句"继续"
+    "auto_switch_on_limit": True,    # 「快用完提醒」模式下，额度真用完时也自动换号并续上（「自动换号」模式本来就会）
+    "quiet_switch": True,            # 当前号剩得不多、你离开电脑、Claude 也没在跑时，悄悄换到额度多的号
     "projects_dirs": [str(HOME / ".claude/projects")],
     "accounts": [],
 }
@@ -197,6 +206,19 @@ def menubar_alive() -> bool:
     try:
         return now() - (CDUO / ".menubar_alive").stat().st_mtime < 90
     except FileNotFoundError:
+        return False
+
+
+def menubar_can_resume() -> bool:
+    """菜单栏在跑、而且有「辅助功能」授权，能替你在会话里发一句续上的话。
+
+    菜单栏每 30 秒写一次心跳文件，内容是 ax=1 或 ax=0。旧版菜单栏写的是空文件，按「不能」算。
+    """
+    if not menubar_alive():
+        return False
+    try:
+        return "ax=1" in (CDUO / ".menubar_alive").read_text()
+    except OSError:
         return False
 
 
@@ -847,6 +869,27 @@ def ping_retry_at(u: dict) -> float:
     return (u.get("last_ping") or 0) + wait
 
 
+def prewarm_blocked(u: dict):
+    """这个号长期不能自动预热的原因（周额度紧张、登录失效），没有就返回 None。
+    网络不通、刚失败在等待期这类过一会儿就好的情况不算，那些号照样排在预热队列里。"""
+    u = u or {}
+    if weekly_tight(u):
+        return f"本周额度已用 {u['weekly_util']:.0f}%，先不提前计时"
+    if not u.get("ok") and u.get("error_kind") == "login":
+        return "登录失效，重新登录后再自动计时"
+    return None
+
+
+def ping_wait_reason(u: dict) -> str:
+    """排在前面的号这一轮没发预热的原因，给「接下来」的说明用。"""
+    u = u or {}
+    if not u.get("ok"):
+        return "这一轮没读到额度"
+    if u.get("last_ping_ok", True) is False:
+        return "这次没能预热"
+    return "刚预热过，接口还没显示新窗口"
+
+
 _PING_ERR: dict = {}   # 账号名 -> 最近一次预热失败的类型（login / network / denied / ratelimit / other）
 
 
@@ -911,23 +954,65 @@ def desktop_pids() -> list:
     return pids
 
 
-def quit_desktop(timeout: int = 40) -> None:
+def quit_desktop(timeout: int = 40, term_wait: float = 15) -> None:
+    """让 Claude 正常退出，不弹「确定要退出吗」。
+
+    菜单里的退出（AppleScript quit，和 Cmd+Q 一样）在有会话开着时会被 Claude 拦下来问一句，
+    得有人点确认，换号就卡在那里。Claude 收到 SIGTERM 时照样跑完全部退出清理（保存会话、网页存储等），
+    只是不问。要不要等任务跑完，换号前 wait_before_switch 已经判断过了，所以先发 SIGTERM，
+    没退掉再走菜单退出。
+    """
     if FAKE_DESKTOP or not desktop_pids():
         return
-    subprocess.run(["osascript", "-e", f'tell application id "{BUNDLE_ID}" to quit'], capture_output=True, timeout=30)
+    for pid in desktop_pids():
+        with contextlib.suppress(Exception):
+            os.kill(pid, signal.SIGTERM)
     t0 = now()
-    while desktop_pids() and now() - t0 < timeout:
-        time.sleep(0.5)
+    while desktop_pids() and now() - t0 < term_wait:
+        time.sleep(0.2)
     if desktop_pids():
-        for pid in desktop_pids():
-            with contextlib.suppress(Exception):
-                os.kill(pid, signal.SIGTERM)
+        subprocess.run(["osascript", "-e", f'tell application id "{BUNDLE_ID}" to quit'], capture_output=True, timeout=30)
         t0 = now()
-        while desktop_pids() and now() - t0 < 15:
+        while desktop_pids() and now() - t0 < timeout:
             time.sleep(0.5)
     if desktop_pids():
         raise RuntimeError("Claude 桌面版退不掉，请手动退出后重试")
-    time.sleep(1.0)  # 等它把 config/cookies 刷完
+    _wait_app_flushed()
+
+
+def _helper_pids() -> list:
+    out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True).stdout
+    return [int(p[0]) for p in (line.strip().split(None, 1) for line in out.splitlines())
+            if len(p) == 2 and "/Claude.app/Contents/Frameworks/Claude Helper" in p[1]]
+
+
+def _wait_app_flushed(max_wait: float = 3.0) -> None:
+    """App 主进程退出后，等它的子进程（Cookies 由网络服务子进程写）也退出、登录文件不再变化。
+
+    以前固定等 1 秒。现在通常更快，子进程拖得久时也不会在它写到一半时动文件。
+    """
+    if FAKE_DESKTOP:
+        return
+    t0 = now()
+    while _helper_pids() and now() - t0 < max_wait:
+        time.sleep(0.1)
+    files = [desktop_config_path()] + [APP_SUPPORT / f for f in COOKIE_FILES]
+
+    def sig():
+        out = []
+        for f in files:
+            try:
+                st = f.stat()
+                out.append((st.st_mtime, st.st_size))
+            except OSError:
+                out.append(None)
+        return out
+    last, since = sig(), now()
+    while now() - t0 < max_wait and now() - since < 0.3:
+        time.sleep(0.1)
+        cur = sig()
+        if cur != last:
+            last, since = cur, now()
 
 
 def launch_desktop() -> None:
@@ -1064,6 +1149,160 @@ def wait_idle(cfg: dict, quiet: int = 12, max_wait: int = 900, user_idle: float 
             wait_idle.last_reason = "busy" if busy else "user"
         time.sleep(2)
     return False
+
+
+def wait_user_idle(seconds: float, max_wait: float) -> bool:
+    """等你 seconds 秒没碰键盘鼠标，最多等 max_wait 秒。"""
+    t0 = now()
+    while now() - t0 < max_wait:
+        if user_away(seconds):
+            return True
+        time.sleep(2)
+    return user_away(seconds)
+
+
+def _subagent_files(path: str) -> list:
+    sub = os.path.join(path[:-6], "subagents")
+    if not os.path.isdir(sub):
+        return []
+    with contextlib.suppress(OSError):
+        return [sub] + [os.path.join(sub, n) for n in os.listdir(sub) if n.endswith(".jsonl")]
+    return []
+
+
+def _tool_pending(path: str) -> bool:
+    """这一轮里有工具调用还没拿到结果：有工具正执行到一半（比如一条命令、一个子任务）。
+
+    遇到你新发的一条消息就从头算，以前被打断、永远等不到结果的工具调用不算。
+    """
+    pending = set()
+    try:
+        entries = tail_entries(path)
+    except OSError:
+        return False
+    for e in entries:
+        if e.get("isSidechain") or e.get("isMeta"):
+            continue
+        c = (e.get("message") or {}).get("content")
+        if e.get("type") == "user" and (isinstance(c, str) or (isinstance(c, list) and not any(
+                isinstance(x, dict) and x.get("type") == "tool_result" for x in c))):
+            pending.clear()
+            continue
+        if not isinstance(c, list):
+            continue
+        for x in c:
+            if not isinstance(x, dict):
+                continue
+            if e.get("type") == "assistant" and x.get("type") == "tool_use" and x.get("id"):
+                pending.add(x["id"])
+            elif e.get("type") == "user" and x.get("type") == "tool_result":
+                pending.discard(x.get("tool_use_id"))
+    return bool(pending)
+
+
+def _last_convo_ts(path: str) -> float:
+    """会话记录里最后一条对话（你或 Claude 说的话、工具调用和结果，含后台任务通知；不含 hook 输出等元信息）的时间。"""
+    try:
+        entries = tail_entries(path)
+    except OSError:
+        return 0.0
+    for e in reversed(entries):
+        if e.get("type") in ("user", "assistant") and not e.get("isSidechain") and not e.get("isMeta"):
+            return parse_iso(e.get("timestamp")) or 0.0
+    return 0.0
+
+
+def running_sessions(cfg: dict) -> list:
+    """桌面版里这一轮还没结束的会话：[{session, cli, title, tool}]，tool=有工具正执行到一半。
+
+    会话文件里的 lastTurnEdgeAt 在一轮开始和结束时各更新一次：开始时和 latestUserFrameAt 几乎相同，
+    结束后比它晚。很久以前异常结束的会话会一直停在「开始」状态，所以还要求记录（含子任务）最近
+    2 分钟内写过。后台任务完成通知这类不是你发的消息也会开始一轮，这时只认刚刚还在写记录的会话。
+    只看最近 12 小时改过的会话文件，同一个会话取最新的那份（其他账号/组织文件夹里是同步过去的旧副本）。
+    """
+    t, best = now(), {}
+    if not SESSIONS_ROOT.is_dir():
+        return []
+    for p in SESSIONS_ROOT.glob("*/*/local_*.json"):
+        try:
+            if t - p.stat().st_mtime > 12 * 3600:
+                continue
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        sid = d.get("sessionId") or f"local_{_uuid_of(p.name)}"
+        if sid not in best or (d.get("lastActivityAt") or 0) > (best[sid].get("lastActivityAt") or 0):
+            best[sid] = dict(d, sessionId=sid)
+    res = []
+    for sid, d in best.items():
+        if d.get("isArchived"):
+            continue
+        path = transcript_for(cfg, d.get("cliSessionId"))
+        if not path:
+            continue
+        mt = _newest_mtime([path] + _subagent_files(path))
+        edge = (d.get("lastTurnEdgeAt") or 0) / 1000
+        user = (d.get("latestUserFrameAt") or 0) / 1000
+        if not edge and not user:                 # 认不出这一轮的状态：不算，免得给没在跑的会话发「继续」
+            continue
+        if user and edge <= user + 1:             # 你发的消息开始了这一轮，还没结束
+            alive = t - mt <= RUNNING_WINDOW
+        else:
+            # 不是你开始的一轮（后台任务完成通知等）：上一轮结束之后对话里又有了新内容，而且刚刚还在写。
+            # 只看对话本身：一轮结束后几秒内还会写 hook 输出、用量统计这类记录，不能算成还在跑
+            alive = t - mt <= 60 and _last_convo_ts(path) > edge + 3
+        if alive:
+            res.append({"session": sid, "cli": d.get("cliSessionId"), "title": d.get("title") or "",
+                        "tool": _tool_pending(path)})
+    return res
+
+
+def wait_before_switch(cfg: dict, user_idle: float = 0, interrupt: bool = True, max_wait: float = 900,
+                       on_busy=None):
+    """换号重启前的等待。返回要在重启后续上的会话列表（[] 表示已经安静、没有要续上的）；放弃时返回 None。
+
+    1. 最多等 SWITCH_WAIT 秒让 Claude 自己停下（一半的换号 23 秒内就能等到）。
+    2. 还在跑：有工具执行到一半的，再多等 TOOL_WAIT 秒（模型生成到一半被打断是安全的，命令跑到一半不一定）。
+    3. 然后打断：返回还在跑的会话，重启后由菜单栏逐个发一句续上的话。
+    不能打断时（interrupt=False，或者菜单栏没有辅助功能授权、没法续上）照旧等，最多 max_wait 秒。
+    user_idle>0 时，打断前还要等你这么多秒没碰键盘鼠标，不在你打字时重启。
+    on_busy(busy, until, tool)：把正在跑的任务和最晚的打断时间告诉菜单栏。
+    """
+    t0 = now()
+    can = interrupt and cfg.get("auto_resume", True) and menubar_can_resume()
+
+    def told(busy, until, tool=False):
+        if on_busy:
+            on_busy([b["title"] for b in busy], until, tool)
+
+    def settled(limit: float) -> bool:
+        """记录安静下来、而且没有哪个会话这一轮还没结束（模型长时间思考时不写记录，光看写入会误判）。"""
+        end = now() + limit
+        while True:
+            if wait_idle(cfg, max_wait=max(end - now(), 4), user_idle=user_idle):
+                if not running_sessions(cfg):
+                    return True
+                wait_idle.last_reason = "busy"
+            if now() >= end:
+                return False
+            time.sleep(2)
+
+    told(running_sessions(cfg), t0 + SWITCH_WAIT if can else None)
+    if settled(min(SWITCH_WAIT, max_wait)):
+        return []
+    busy = running_sessions(cfg) if can and wait_idle.last_reason == "busy" else []
+    if not busy:      # 不能打断、你在用电脑、或者认不出是哪个会话在写：照旧等它自己停
+        rest = max_wait - (now() - t0)
+        return [] if rest > 0 and settled(rest) else None
+    if any(b["tool"] for b in busy):
+        told(busy, now() + TOOL_WAIT, tool=True)
+        if settled(TOOL_WAIT):
+            return []
+        busy = running_sessions(cfg) or busy
+    if user_idle > 0 and not wait_user_idle(user_idle, max(0.0, max_wait - (now() - t0))):
+        wait_idle.last_reason = "user"
+        return None
+    return busy
 
 
 # ───────────────────────── 桌面版：登录快照 ─────────────────────────
@@ -1525,6 +1764,7 @@ def ping_candidates(cfg: dict, st: dict):
     - 都没在计时：先启动桌面版当前在用的那个；
     - 有在计时的：当最近启动的那个窗口已经跑了 5h/n，就启动下一个空闲账号。
     排在前面的号这一轮发不了（网络不通、在失败后的等待期……）时，tick 会接着试后面的，不会卡住。
+    周额度紧张、登录失效的号不排进来（见 prewarm_blocked）：它们一直不会发，排进来只会让「接下来」一直显示它。
     """
     accts = prewarm_accounts(cfg)
     if not accts:
@@ -1538,6 +1778,10 @@ def ping_candidates(cfg: dict, st: dict):
         return [], f"{accounts_text(n)}都在计时，刷新时间已错开", None
     cur = st.get("desktop_current")
     idle.sort(key=lambda a: (0 if a["name"] == cur else 1, accts.index(a)))
+    blocked = {a["name"]: prewarm_blocked(st["accounts"].get(a["name"], {})) for a in idle}
+    if all(blocked.values()):
+        return [], f"{lbl(cfg, idle[0]['name'])} {blocked[idle[0]['name']]}", None
+    idle = [a for a in idle if not blocked[a["name"]]]
     first = lbl(cfg, idle[0]["name"])
     if not running:
         return idle, f"现在让 {first} 开始计时", now()
@@ -1618,7 +1862,8 @@ def _save_tick_state(cfg: dict, st: dict, notified0) -> None:
             old = cur["accounts"].get(name) or {}
             new = dict(old) if (old.get("fetched") or 0) > (u.get("fetched") or 0) else dict(u)
             if (old.get("last_ping") or 0) > (new.get("last_ping") or 0):
-                new["last_ping"], new["last_ping_ok"] = old["last_ping"], old.get("last_ping_ok", True)
+                for k in ("last_ping", "last_ping_ok", "last_ping_kind"):   # 失败类型决定多久再试，要跟着一起带过来
+                    new[k] = old.get(k, True if k == "last_ping_ok" else None)
             cur["accounts"][name] = new
         for k in TICK_OWNED:
             if k in st:
@@ -1773,7 +2018,8 @@ def tick(cfg: dict, verbose: bool = False, allow_ping: bool = True) -> dict:
             ready = [x for x in cands if can_ping(st["accounts"].get(x["name"], {}))]
             if ready:
                 if ready[0] is not cands[0]:
-                    why = f"现在让 {lbl(cfg, ready[0]['name'])} 开始计时（{lbl(cfg, cands[0]['name'])} 这次没能预热，先轮到它）"
+                    skip = ping_wait_reason(st["accounts"].get(cands[0]["name"], {}))
+                    why = f"现在让 {lbl(cfg, ready[0]['name'])} 开始计时（{lbl(cfg, cands[0]['name'])} {skip}，先轮到它）"
                 acct = ready[0]
             else:
                 waits = [(ping_retry_at(st["accounts"].get(x["name"], {})), i, x) for i, x in enumerate(cands)
@@ -1789,7 +2035,9 @@ def tick(cfg: dict, verbose: bool = False, allow_ping: bool = True) -> dict:
             why = "网络/代理连不上，恢复后继续自动计时"
         elif not active:
             why = f"现在不在自动计时时段（{cfg['active_hours']['start']}–{cfg['active_hours']['end']}）"
-        idle_next = [x["name"] for x in prewarm_accounts(cfg) if not est_resets(st["accounts"].get(x["name"], {}))]
+        idle_next = [x["name"] for x in prewarm_accounts(cfg)
+                     if not est_resets(st["accounts"].get(x["name"], {}))
+                     and not prewarm_blocked(st["accounts"].get(x["name"], {}))]
         idle_next.sort(key=lambda n: 0 if n == st.get("desktop_current") else 1)
         st["next_ping"] = {"at": due if enabled else None, "why": why,
                            "name": acct["name"] if acct else (idle_next[0] if idle_next else None)}
@@ -1803,14 +2051,16 @@ def tick(cfg: dict, verbose: bool = False, allow_ping: bool = True) -> dict:
         exhausted = bool(inter) or (cur_u is not None and cur_u >= 99.5)
         app_up = bool(desktop_pids())
         check_after_switch(st, app_up)
-        plan = None   # ("switch", 目标, 要续上的任务) / ("resume", None, 任务)
-        if mode == "idle" and exhausted:
+        plan = None   # {"do": "switch"/"resume", "target", "items", "why": "limit"/"expiring"/"quiet"}
+        # 撞上额度自动换号：「自动换号」模式本来就会；「快用完提醒」模式由 auto_switch_on_limit 决定（默认开）
+        limit_auto = mode == "idle" or (mode == "notify" and cfg.get("auto_switch_on_limit", True))
+        if limit_auto and exhausted:
             if inter and cur_u is not None and cur_u < 90:      # 等的时候本号已经刷新
-                plan = ("resume", None, inter)
+                plan = {"do": "resume", "items": inter, "why": "limit"}
             else:
                 tgt = pick_target(cfg, st, exclude=cur)
                 if tgt:
-                    plan = ("switch", tgt, inter)
+                    plan = {"do": "switch", "target": tgt, "items": inter, "why": "limit"}
                     rec = {"action": "switch", "kind": "limit", "target": tgt, "urgent": True,
                            "reason": f"{lbl(cfg, cur)} 额度用完了" + ("，换号后自动续上被打断的任务" if inter else "")}
                     st["recommend"] = rec
@@ -1821,39 +2071,68 @@ def tick(cfg: dict, verbose: bool = False, allow_ping: bool = True) -> dict:
                         notify((f"{hhmm(soon)} 有号刷新后，会自动换过去" + ("并续上被打断的任务" if inter else ""))
                                if soon else "等额度刷新后再继续", f"{accounts_text(len(cfg['accounts']))}都用完了")
                         st["last_notified"] = f"wait:{soon}"
-        if not (mode == "idle" and exhausted and not plan):
+        if not (limit_auto and exhausted and not plan):
             st.pop("resume_wait", None)
         if mode == "idle" and not plan and rec.get("action") == "switch" and not rec.get("urgent") \
                 and app_up and now() - last_transcript_write(cfg) > 3600 and user_away(600):
             # 桌面版的 Claude Code 会话 1 小时没动静（缓存反正过期了，换号不多花），而且你 10 分钟没碰电脑。
             # 普通聊天的回复不写会话记录，所以要靠"你离开了"来保证不会在你聊天、打字时把 App 重启掉
-            plan = ("switch", rec["target"], [])
-        if mode == "notify":            # 「只显示」不发通知；「自动换号」自己会换号，也不发建议
+            plan = {"do": "switch", "target": rec["target"], "items": [], "why": "expiring"}
+        if not plan and mode != "off" and cfg.get("quiet_switch", True) and not exhausted:
+            plan = quiet_switch_plan(cfg, st, cur)
+        if mode == "notify" and not (limit_auto and exhausted):
+            # 「只显示」不发通知；撞额度时会自动换（或在等刷新），也不再发「该换了」的建议
             notify_policy(cfg, st, rec, inter)
         if rec.get("action") != "switch" and not str(st.get("last_notified") or "").startswith("wait:"):
             st["last_notified"] = None
         _save_tick_state(cfg, st, notified0)
         if pinged:
             log(f"tick: pinged {pinged}")
-    if plan and plan[0] == "switch":
+    if plan and plan["do"] == "switch":
         sw = load_state().get("switching") or {}
         if now() - (sw.get("since") or 0) < 20 * 60:     # 菜单栏/命令行正在换号：别再插一脚
-            log(f"auto-switch to {plan[1]} skipped: switch to {sw.get('to')} already in progress")
+            log(f"auto-switch to {plan['target']} skipped: switch to {sw.get('to')} already in progress")
             plan = None
-    if plan and plan[0] == "resume":
+    if plan and plan["do"] == "resume":
         if cfg.get("auto_resume", True) and app_up:
-            queue_resume(plan[2], "reset", delay=2)
+            queue_resume(plan["items"], "reset", delay=2)
     elif plan:
-        log(f"auto-switch to {plan[1]} ({rec.get('reason')}, app {'running' if app_up else 'closed'})")
+        why = plan["why"]
+        log(f"auto-switch to {plan['target']} ({why}: {plan.get('reason') or rec.get('reason')}, "
+            f"app {'running' if app_up else 'closed'})")
         try:
-            # 自动换号要等你 30 秒没碰键盘鼠标，免得在你打字时把 App 关掉、草稿丢了
-            do_switch(cfg, plan[1], after_turn=app_up, relaunch=app_up, resume=app_up,
-                      user_idle=30 if app_up else 0)
+            # 撞额度：只等你几秒没碰键盘鼠标（免得吞掉正在打的字），这时任务都已经停了；
+            # 顺手换去用快作废的额度：等你 30 秒；安静时提前换：要你离开 5 分钟
+            idle = {"limit": LIMIT_USER_IDLE, "expiring": 30, "quiet": QUIET_AWAY}[why]
+            do_switch(cfg, plan["target"], after_turn=app_up, relaunch=app_up, resume=app_up,
+                      user_idle=idle if app_up else 0, quiet=why == "quiet",
+                      max_wait=120 if why == "quiet" else 900)
         except SystemExit:
             pass
         except Exception as e:
             log(f"auto-switch failed: {e}")
     return load_state()
+
+
+def quiet_switch_plan(cfg: dict, st: dict, cur):
+    """安静时提前换：当前号剩得不多（< 45%），另一个号还剩很多（≥ 45%），桌面版的会话 10 分钟没动静，
+    而且你离开电脑 5 分钟以上（锁屏也算）。目标号按 EDF 挑最早刷新的，周额度紧张的号不选。
+
+    这时换号不打断任何任务。干活时用满才换的那一次，就变成了你不在时的这一次。
+    """
+    if not cur:
+        return None
+    cu = decision_util(st["accounts"].get(cur, {}))
+    if cu is None or 100 - cu >= QUIET_LEFT:
+        return None
+    tgt = pick_target(cfg, st, exclude=cur, max_util=100 - QUIET_LEFT + 1e-9, allow_tight=False)
+    if not tgt:
+        return None
+    if now() - last_transcript_write(cfg) < QUIET_CLAUDE_IDLE or not user_away(QUIET_AWAY):
+        return None
+    tu = decision_util(st["accounts"].get(tgt, {})) or 0
+    return {"do": "switch", "target": tgt, "items": [], "why": "quiet",
+            "reason": f"{lbl(cfg, cur)} 剩 {100 - cu:.0f}%，{lbl(cfg, tgt)} 剩 {100 - tu:.0f}%"}
 
 
 # ───────────────────────── 被额度打断的任务：检测 + 续上 ─────────────────────────
@@ -1863,6 +2142,7 @@ RESUME_MARK = "（Cduo）"
 RESUME_TEXT = {
     "switch": RESUME_MARK + "上一轮因为额度用完被中断了，现在已换到另一个账号。请先确认刚才做到哪一步，再从中断的地方继续。",
     "reset": RESUME_MARK + "上一轮因为额度用完被中断了，现在额度已刷新。请先确认刚才做到哪一步，再从中断的地方继续。",
+    "busy": RESUME_MARK + "刚才为了换号重启了 Claude，上一轮被打断了，现在已换到另一个账号。请先确认刚才做到哪一步，再从中断的地方继续。",
     "test": RESUME_MARK + "测试：这是 Cduo「自动续上」功能的测试消息，不用做任何事，回复「收到」即可。",
 }
 
@@ -2147,8 +2427,11 @@ def cmd_resume(args, cfg):
     print(f"✓ 已排队：约 {int(float(args.delay))} 秒后，菜单栏会打开「{item['title'] or d['sessionId']}」并发一句续上的话")
 
 
-def pick_target(cfg: dict, st: dict, exclude=None):
-    """还有余量（<90%）、本周额度没用完的号里，选最早刷新的那个（EDF）；周额度紧张的号排后面。"""
+def pick_target(cfg: dict, st: dict, exclude=None, max_util: float = 90, allow_tight: bool = True):
+    """还有余量（< max_util）、本周额度没用完的号里，选最早刷新的那个（EDF）；周额度紧张的号排后面。
+
+    allow_tight=False：周额度紧张的号不选（安静时提前换用，不为了这个去花周额度）。
+    """
     c = []
     for a in cfg["accounts"]:
         n = a["name"]
@@ -2156,7 +2439,7 @@ def pick_target(cfg: dict, st: dict, exclude=None):
             continue
         u = st["accounts"].get(n, {})
         eu, dr = decision_util(u), decision_resets(u)
-        if eu is None or eu >= 90 or weekly_out(u):
+        if eu is None or eu >= max_util or weekly_out(u) or (not allow_tight and weekly_tight(u)):
             continue
         c.append((1 if weekly_tight(u) else 0, 0 if dr else 1, dr or 9e12, n))
     return min(c)[-1] if c else None
@@ -2173,9 +2456,49 @@ def spawn_detached(args: list) -> None:
                      stdout=out, stderr=out, start_new_session=True, env=env, cwd=str(HOME))
 
 
+DESKTOP_LOG = HOME / "Library/Logs/Claude/main.log"
+WINDOW_RE = re.compile(rb"\[startup-perf\] main window shown (\d+) ms after launch")
+
+
+def _desktop_log_size() -> int:
+    try:
+        return DESKTOP_LOG.stat().st_size
+    except OSError:
+        return -1
+
+
+def desktop_window_seconds(log_pos: int, timeout: float = 20):
+    """桌面版启动后多久出现主窗口。读它自己的日志（startup-perf 那行写着启动后多少毫秒），读不到返回 None。"""
+    if FAKE_DESKTOP or log_pos < 0:
+        return None
+    t0 = now()
+    while now() - t0 < timeout:
+        try:
+            with open(DESKTOP_LOG, "rb") as f:
+                f.seek(0, 2)
+                if f.tell() < log_pos:        # 日志轮转了
+                    log_pos = 0
+                f.seek(log_pos)
+                m = WINDOW_RE.search(f.read())
+            if m:
+                return int(m.group(1)) / 1000
+        except OSError:
+            return None
+        time.sleep(1)
+    return None
+
+
 def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool = True, force: bool = False,
-              resume: bool = True, user_idle: float = 0) -> None:
-    """user_idle>0：还要等你这么多秒没碰键盘鼠标再重启 Claude（自动换号用）。"""
+              resume: bool = True, user_idle: float = 0, interrupt: bool = True, max_wait: float = 900,
+              quiet: bool = False) -> None:
+    """换号。
+
+    after_turn：桌面版开着时先等 Claude 停下（见 wait_before_switch）。interrupt=True 时最多等 30 秒，
+    还在跑的任务打断、换号后续上；需要菜单栏有辅助功能授权，没有就照旧等。
+    user_idle>0：还要等你这么多秒没碰键盘鼠标再重启 Claude（自动换号用）。
+    quiet=True：安静时提前换。等不到安静就放弃，不发「切换取消」。
+    每一步用了多久记进日志（switch timing），用来找该优化哪一步。
+    """
     get_account(cfg, target)
     if not has_profile(target):
         die(f"{target} 还没有桌面版登录快照。先在桌面版登录它，然后运行 cduo capture {target}")
@@ -2185,9 +2508,11 @@ def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool =
         print(f"桌面版已经是 {lbl(cfg, target)}")
         return
     T = lbl(cfg, target)
+    t_begin, timing = now(), {}
 
-    def phase(p):  # 给菜单栏看的进度
-        update_state(lambda s: s.__setitem__("switching", {"to": target, "phase": p, "since": now()} if p else None))
+    def phase(p, **extra):  # 给菜单栏看的进度
+        update_state(lambda s: s.__setitem__(
+            "switching", dict({"to": target, "phase": p, "since": t_begin}, **extra) if p else None))
 
     # 桌面版的文件不是 cduo 认识的样子（Claude 大版本更新可能改掉）：一个文件都不碰，也不用等、不用重启
     problems = desktop_compat_problems()
@@ -2195,28 +2520,45 @@ def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool =
         log("switch refused: " + "; ".join(problems))
         notify("Claude 的数据结构和 Cduo 认识的不一样，为免弄坏登录没有换号。运行 cduo doctor 看详情", "切换取消")
         die("没有换号：" + "；".join(problems))
+    busy = []
     if after_turn and desktop_pids():
         phase("waiting")
         log(f"switch→{target}: waiting for idle")
-        if not wait_idle(cfg, user_idle=user_idle):
+        busy = wait_before_switch(
+            cfg, user_idle=user_idle, interrupt=interrupt and relaunch and not quiet, max_wait=max_wait,
+            on_busy=lambda titles, until, tool: phase("waiting", busy=titles, until=until, tool=tool))
+        if busy is None:
             phase(None)
             why = "你一直在用电脑" if getattr(wait_idle, "last_reason", "") == "user" else "Claude 一直在回复"
+            if quiet:
+                log(f"quiet switch to {target} given up: {why}")
+                return
             notify(f"{why}，切换已取消，稍后再试", "切换取消")
-            die(f"等了 15 分钟，{why}，取消切换")
-    # 只有"被额度打断、之后没人动过"的任务才自动续上；正常换号什么都不发
+            die(f"等了 {dur(now() - t_begin)}，{why}，取消切换")
+        timing["wait"] = now() - t_begin
+    # 被额度打断、之后没人动过的任务，以及刚才为了换号打断的任务，换号后续上；正常换号什么都不发
     to_resume = interrupted_now(cfg, load_state()) if resume and cfg.get("auto_resume", True) else []
+    have = {i["session"] for i in to_resume}
+    cut = [dict(b, error_uuid=f"busy:{b['session']}:{now():.0f}", at=now()) for b in busy if b["session"] not in have]
     ver = desktop_app_version()
     seen = st.get("desktop_versions_ok") or []
     new_ver = bool(ver and seen and ver not in seen)   # Claude 更新后第一次换号
+    log_pos = -1
     with file_lock("switch"):
         was_running = bool(desktop_pids())
         phase("restarting")
-        notify("Claude 会自动重启，约 10 秒", f"正在切换到 {T}")
+        if cut:
+            notify(f"还有 {len(cut)} 个任务在跑，重启后会自动续上。Claude 约 10 秒后回来", f"正在切换到 {T}")
+        else:
+            notify("Claude 会自动重启，约 10 秒", f"正在切换到 {T}")
+        t = now()
         try:
             quit_desktop()
         except Exception as e:
             phase(None)
             die(str(e))
+        timing["quit"] = now() - t
+        t = now()
         bk = backup_desktop(f"to-{target}")
         try:
             if cur:
@@ -2240,11 +2582,14 @@ def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool =
             die(f"{e}" + ("（已恢复到切换前的登录）" if rolled else
                           (f"（自动恢复失败，可以运行 cduo restore {bk.name} 手动恢复）" if bk else "")))
         pin_org_for(cfg, target)           # 固定组织失败不影响换号（里面自己兜底）
+        timing["files"] = now() - t
+        t = now()
         try:
             s = sync_sessions()
         except Exception as e:             # 会话列表同步失败也不影响换号，后台调度会再补
             log(f"sync_sessions after switch failed: {e}")
             s = {"error": str(e)[:80]}
+        timing["sync"] = now() - t
 
         def done(st2):
             st2["desktop_current"] = target
@@ -2255,18 +2600,40 @@ def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool =
                 st2["desktop_versions_ok"] = ([v for v in (st2.get("desktop_versions_ok") or []) if v != ver]
                                               + [ver])[-10:]
         update_state(done)
-        if relaunch and (was_running or not FAKE_DESKTOP):
+        launched = relaunch and (was_running or not FAKE_DESKTOP)
+        if launched:
+            log_pos = _desktop_log_size()
             launch_desktop()
     msg = f"已切换到 {T}"
-    log(f"switch {cur} -> {target} {s}" + (f" (first switch on Claude {ver})" if new_ver else ""))
+    log(f"switch {cur} -> {target} {s}" + (f" (first switch on Claude {ver})" if new_ver else "")
+        + (" (quiet)" if quiet else ""))
     tip = (f"\nClaude 更新到了 {ver}，这是第一次在新版本上换号。如果打开后要求重新登录，运行 cduo restore latest"
            if new_ver else "")
-    if to_resume and relaunch and was_running:
+    resumable = relaunch and was_running
+    if resumable and to_resume:
         queue_resume(to_resume, "switch")
-        notify(f"Claude 打开后会自动续上 {len(to_resume)} 个被额度打断的任务" + tip, msg)
+    if resumable and cut:
+        queue_resume(cut, "busy")
+    n = (len(to_resume) + len(cut)) if resumable else 0
+    if n:
+        notify(f"Claude 打开后会自动续上 {n} 个被打断的任务" + tip, msg)
+    elif quiet:
+        notify("你不在电脑前、Claude 也没在跑，先换到额度多的号。点开原来的会话就能接着聊" + tip, msg)
     else:
         notify("点开原来的会话就能接着聊" + tip, msg)
     print(f"{C['g']}✓ {msg}{C['r']}")
+    if log_pos >= 0:
+        win = desktop_window_seconds(log_pos)
+        if win is not None:
+            timing["window"] = win
+    parts = [f"{k} {v:.1f}s" for k, v in timing.items()]
+    log("switch timing: " + ", ".join(parts) + f" (total {sum(timing.values()):.1f}s"
+        + (f", {len(cut)} task(s) cut" if cut else "") + ")")
+
+    def keep(st2):
+        if (st2.get("last_switch") or {}).get("to") == target:
+            st2["last_switch"]["timing"] = {k: round(v, 1) for k, v in timing.items()}
+    update_state(keep)
 
 
 # ───────────────────────── 命令 ─────────────────────────
@@ -2297,7 +2664,9 @@ def cmd_status(args, cfg):
                                                  for a in cfg["accounts"] if a.get("org_uuid")),
                             "org_names": sorted({a.get("org_name") for a in cfg["accounts"] if a.get("org_name")}),
                             "active_hours": cfg.get("active_hours"),
-                            "notify_expiring": cfg.get("notify_expiring", False)},
+                            "notify_expiring": cfg.get("notify_expiring", False),
+                            "auto_switch_on_limit": cfg.get("auto_switch_on_limit", True),
+                            "quiet_switch": cfg.get("quiet_switch", True)},
                "in_active_hours": in_active_hours(cfg),
                "net_down_since": st.get("net_down_since")}
         if out["recommend"] and out["recommend"].get("target"):
@@ -2389,7 +2758,7 @@ def cmd_switch(args, cfg):
             target = pick_target(cfg, st, exclude=cur) or others[0]
     if (in_desktop_app() or under_claude_process()) and not args.detached:
         spawn_detached(["switch", target, "--after-turn", "--detached"] + (["--force"] if args.force else []))
-        print(f"好的：等这一轮回复结束后（约十几秒），Claude 会自动重启并切到 {target}。"
+        print(f"好的：等这一轮回复结束后（最多半分钟），Claude 会自动重启并切到 {target}。"
               f"重启后点开原来的会话就能接着聊。")
         return
     do_switch(cfg, target, after_turn=args.after_turn, relaunch=not args.no_relaunch, force=args.force)
@@ -2709,7 +3078,8 @@ def cmd_config(args, cfg):
         if val not in ("off", "notify", "idle"):
             die("auto_switch 只能是 off / notify / idle")
         cfg[key] = val
-    elif key in ("prewarm_enabled", "confirm_switch", "pin_org", "auto_resume", "notify_expiring"):
+    elif key in ("prewarm_enabled", "confirm_switch", "pin_org", "auto_resume", "notify_expiring",
+                 "auto_switch_on_limit", "quiet_switch"):
         cfg[key] = onoff(val)
     elif key in ("proxy", "claude_bin"):
         cfg[key] = val
@@ -2765,7 +3135,8 @@ def cmd_prewarm(args, cfg):
 def _delete_cli_login(cli_dir: str) -> bool:
     """删掉 cduo 自己建的 CLI 目录里的登录：钥匙串条目和整个目录。不是 cduo 建的目录一律不动。"""
     try:
-        inside = pathlib.Path(cli_dir).resolve().is_relative_to(CLIROOT.resolve())
+        p, root = pathlib.Path(cli_dir).resolve(), CLIROOT.resolve()
+        inside = p != root and p.is_relative_to(root)  # 只删某个号自己的子目录，cli/ 本身不能删
     except OSError:                                   # 路径读不了就不动
         inside = False
     if not inside:

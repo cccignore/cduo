@@ -178,6 +178,9 @@ final class Model: ObservableObject {
     @Published var nextName: String? = nil
     @Published var switchingTo: String? = nil
     @Published var switchPhase = ""
+    @Published var switchBusy: [String] = []        // 换号前还在跑的任务
+    @Published var switchUntil: Double? = nil       // 最晚这个时间打断它们（换号后续上）
+    @Published var switchTool = false               // 有工具正执行到一半，多等一会儿
     @Published var mode = "notify"
     @Published var threshold = 95.0
     @Published var prewarm = true
@@ -202,6 +205,8 @@ final class Model: ObservableObject {
     @Published var recKind = ""
     @Published var netDownSince: Double? = nil
     @Published var notifyExpiring = false
+    @Published var autoOnLimit = true
+    @Published var quietSwitch = true
     var onSwitchError: ((String) -> Void)?
 
     /// 当前号按现在的速度 1 小时内会用完（而且在刷新之前）：返回预计时间
@@ -291,6 +296,9 @@ final class Model: ObservableObject {
         let sw = j["switching"] as? [String: Any]
         switchingTo = sw?["to"] as? String
         switchPhase = sw?["phase"] as? String ?? ""
+        switchBusy = sw?["busy"] as? [String] ?? []
+        switchUntil = sw?["until"] as? Double
+        switchTool = sw?["tool"] as? Bool ?? false
         interrupted = (j["interrupted"] as? [[String: Any]] ?? []).map { $0["title"] as? String ?? "" }
         let rw = j["resume_wait"] as? [String: Any]
         waitUntil = rw == nil ? nil : (rw?["until"] as? Double ?? 0)
@@ -306,6 +314,8 @@ final class Model: ObservableObject {
             pinOrg = s["pin_org"] as? Bool ?? true
             autoResume = s["auto_resume"] as? Bool ?? true
             notifyExpiring = s["notify_expiring"] as? Bool ?? false
+            autoOnLimit = s["auto_switch_on_limit"] as? Bool ?? true
+            quietSwitch = s["quiet_switch"] as? Bool ?? true
             pinReady = s["pin_org_ready"] as? Bool ?? true
             if let o = (s["org_names"] as? [String])?.first { orgName = o.components(separatedBy: " - ").first ?? o }
             if let w = s["work_hours"] as? [String: Any] {
@@ -327,6 +337,18 @@ final class Model: ObservableObject {
         if confirm && confirmFor != name { confirmFor = name; return }
         confirmFor = nil
         startSwitch(name)
+    }
+
+    /// 换号进度条上的话：等哪些任务、最晚几点打断它们（换号后自动续上）
+    func switchText(_ to: String) -> String {
+        guard switchPhase == "waiting" else { return "正在重启 Claude，切到 \(display(to))…" }
+        guard let first = switchBusy.first else { return "等 Claude 这一轮回复结束，就切到 \(display(to))" }
+        let what = switchBusy.count == 1 ? "「\(first)」还在跑" : "「\(first)」等 \(switchBusy.count) 个任务还在跑"
+        guard let u = switchUntil else { return "\(what)，等它们停下就切到 \(display(to))" }
+        let t = DateFormatter(); t.dateFormat = "HH:mm:ss"
+        let when = t.string(from: Date(timeIntervalSince1970: u))
+        return switchTool ? "\(what)，有命令正执行到一半，最多等到 \(when)，之后切到 \(display(to))，并自动续上"
+                          : "\(what)，最多等到 \(when)，之后切到 \(display(to))，并自动续上"
     }
 
     func startSwitch(_ name: String) {
@@ -599,9 +621,7 @@ struct MainView: View {
 
     @ViewBuilder var status: some View {
         if let to = m.switchingTo {
-            Banner(icon: "arrow.triangle.2.circlepath",
-                   text: m.switchPhase == "waiting" ? "等 Claude 这一轮回复结束，就切到 \(m.display(to))" : "正在重启 Claude，切到 \(m.display(to))…",
-                   color: .accentColor)
+            Banner(icon: "arrow.triangle.2.circlepath", text: m.switchText(to), color: .accentColor)
         } else if let t = m.resuming {
             Banner(icon: "play.circle.fill", text: "正在续上被额度打断的任务「\(t.isEmpty ? "会话" : t)」…", color: .accentColor)
         } else if let since = m.netDownSince {
@@ -730,7 +750,17 @@ struct SettingsView: View {
                                 }.pickerStyle(.segmented).labelsHidden().frame(width: 150)
                             }
                         }
-                        row("自动续上被打断的任务", note: "只在额度用完、任务被迫中断时，换号后替你发一句「继续」") {
+                        if m.mode == "notify" {
+                            row("额度用完时自动换号", note: "真用完、任务停下时直接换到还有额度的号，不用等你点「切换」") {
+                                toggle({ m.autoOnLimit }, { m.autoOnLimit = $0; m.set("auto_switch_on_limit", $0 ? "on" : "off") })
+                            }
+                        }
+                        if m.mode != "off" {
+                            row("没人用时提前换号", note: "当前号剩不到 45%、你离开电脑 5 分钟以上、Claude 也没在跑时，换到额度多的号，干活时少被打断") {
+                                toggle({ m.quietSwitch }, { m.quietSwitch = $0; m.set("quiet_switch", $0 ? "on" : "off") })
+                            }
+                        }
+                        row("自动续上被打断的任务", note: "任务因为额度用完、或者换号时还在跑被打断，换号后替你发一句「继续」") {
                             toggle({ m.autoResume }, { m.autoResume = $0; m.set("auto_resume", $0 ? "on" : "off") })
                         }
                         if m.autoResume && !m.axTrusted {
@@ -1205,7 +1235,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     func heartbeat() {
         try? FileManager.default.createDirectory(atPath: cduoDir, withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: cduoDir + "/.menubar_alive", contents: Data())
+        // 内容告诉 cduo 能不能替你续上任务：没有辅助功能授权时，换号就不打断还在跑的任务，照旧等它们停
+        FileManager.default.createFile(atPath: cduoDir + "/.menubar_alive", contents: Data((AXIsProcessTrusted() ? "ax=1" : "ax=0").utf8))
     }
 
     func drainQueue() {

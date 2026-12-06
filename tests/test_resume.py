@@ -149,8 +149,8 @@ usage.update(A={"util": 0.0, "resets_at": None}, B={"util": 100.0, "resets_at": 
 m.tick(cfg)
 ok(not switched and [(i["session"], i["kind"]) for i in q()] == [(S9, "reset")], f"own window reset → resume in place: {[(i['title'], i['kind']) for i in q()]}")
 
-# 7. 提醒模式：被打断 → 只发通知（带切换按钮），不自动换
-reset_q(); switched.clear(); notes.clear(); cfg["auto_switch"] = "notify"; m.save_config(cfg)
+# 7. 提醒模式、关掉「额度用完时自动换号」：被打断 → 只发通知（带切换按钮），不自动换
+reset_q(); switched.clear(); notes.clear(); cfg["auto_switch"] = "notify"; cfg["auto_switch_on_limit"] = False; m.save_config(cfg)
 st = m.load_state(); st["desktop_current"] = "A"; st["last_switch"] = {"at": time.time()-60}; st["last_notified"] = None; m.save_state(st)
 S10, _ = session("task-notify", [U("x", time.time()-40), ERR(LIM, time.time()-10)])
 usage.update(A={"util": 100.0, "resets_at": NOW+1000}, B={"util": 5.0, "resets_at": NOW+9000})
@@ -159,6 +159,16 @@ ok(not switched and any(t == "任务被额度打断了" and k == "suggest" and t
 # 7b. 用户点了通知上的切换 → do_switch 续上
 m.do_switch(cfg, "B", after_turn=True)
 ok([i["session"] for i in q()] == [S10], f"clicking switch resumes S10: {[i['title'] for i in q()]}")
+# 7c. 提醒模式默认（额度用完时自动换号）：被打断 → 直接换号并续上，不再发「该换了」的建议
+reset_q(); switched.clear(); notes.clear(); cfg.pop("auto_switch_on_limit"); m.save_config(cfg); cur["name"] = "A"
+st = m.load_state(); st["desktop_current"] = "A"; st["last_switch"] = {"at": time.time()-60}; st["last_notified"] = None; m.save_state(st)
+S15, _ = session("task-notify-auto", [U("x", time.time()-40), ERR(LIM, time.time()-10)])
+usage.update(A={"util": 100.0, "resets_at": NOW+1000}, B={"util": 5.0, "resets_at": NOW+9000})
+m.tick(cfg)
+ok(switched and switched[-1][0] == "B" and switched[-1][1].get("user_idle") == m.LIMIT_USER_IDLE,
+   f"notify mode, limit hit → auto switch, short keyboard wait: {switched}")
+ok([i["session"] for i in q()] == [S15], f"…and resumes S15: {[i['title'] for i in q()]}")
+ok(not any(t == "任务被额度打断了" for t, *_ in notes), f"no 'please switch' suggestion when switching itself: {notes}")
 
 # 8. 正常手动换号（没有被打断的任务）→ 不排队
 reset_q(); cur["name"] = "B"

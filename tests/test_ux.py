@@ -254,6 +254,33 @@ ok(st["next_ping"]["name"] == "B" and abs(st["next_ping"]["at"] - m.ping_retry_a
    and "再试" in st["next_ping"]["why"], f"both waiting → 「接下来」 shows the earliest retry (B, 10 min): {st['next_ping']['why']}")
 m.do_ping = lambda c, a, why: pings.append(a["name"]) or True
 
+# ───── 4b. 长期发不了的号（周额度紧张、登录失效）不排进「接下来」 ─────
+for blocked_b, word in ((U(0, None, weekly_util=85.0), "本周额度"),
+                        ({"fetched": time.time(), "ok": False, "util": None, "resets_at": None,
+                          "error": "未登录", "error_kind": "login"}, "重新登录")):
+    usage.update(A=U(40, 3600), B=blocked_b, C=U(0, None))
+    m.save_state({"accounts": {}, "desktop_current": "A"})
+    pings.clear(); st = m.tick(cfgn)
+    np_ = st["next_ping"]
+    ok(pings == ["C"] and np_["at"] is None and word in np_["why"] and np_["name"] != "B",
+       f"only B is left idle and it can't be warmed up → 「接下来」 lists nothing and says why: {np_}")
+    pings.clear(); st = m.tick(cfgn)
+    ok(pings == [] and st["next_ping"]["at"] is None, "…and stays that way instead of 「现在让 B 开始计时」 every round")
+usage.update(A=U(40, 4.5 * 3600), B=U(0, None, weekly_util=85.0), C=U(0, None))
+m.save_state({"accounts": {}, "desktop_current": "A"})
+pings.clear(); st = m.tick(cfgn)
+np_ = st["next_ping"]
+ok(pings == [] and np_["name"] == "C" and np_["at"] > time.time() and np_["why"].startswith("C "),
+   f"not due yet → 「接下来」 names C, the next one that will really start, not B: {np_}")
+usage.update(A=U(40, 3600), B=U(0, None), C=U(0, None))
+m.save_state({"accounts": {"B": dict(U(0, None), fetched=time.time() - 60, last_ping=time.time() - 60,
+                                     last_ping_ok=False, last_ping_kind="network")}, "desktop_current": "A"})
+m._save_tick_state(cfgn, {"accounts": {"B": dict(U(0, None), last_ping=time.time() - 3600, last_ping_ok=False,
+                                                 last_ping_kind="other")}}, None)
+b = m.load_state()["accounts"]["B"]
+ok(b["last_ping_ok"] is False and b["last_ping_kind"] == "network",
+   f"a newer warm-up written meanwhile keeps its failure kind when the tick saves (retry in 10 min, not 60): {b.get('last_ping_kind')}")
+
 # ───── 5. 提醒分级 ─────
 notes = []
 m.notify = lambda msg, title="Cduo", kind="info", target=None: notes.append((title, kind, target))
@@ -374,6 +401,8 @@ ok(outside.exists() and (m.BACKUP/"20260101-000002-to-B").exists() and "没有�
    "a CLI directory cduo didn't create is never deleted; backups shared with another account are kept")
 exited, out, err = capture(m.cmd_remove, NS(name="A", purge=True, force=False), m.load_config())
 ok(exited and any(a["name"] == "A" for a in m.load_config()["accounts"]), "the account the desktop app is using can't be removed")
+ok(m._delete_cli_login(str(m.CLIROOT)) is False and (m.CLIROOT / "A").exists(),
+   "the cli/ folder itself is never deleted, even if a config points an account at it")
 
 # ───── 9. 安静的提醒：没有菜单栏时不退回成会弹横幅的系统通知 ─────
 os.environ.pop("CDUO_NO_NOTIFY")
