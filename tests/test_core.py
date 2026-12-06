@@ -205,6 +205,9 @@ ok(not exited and conf["lastKnownAccountUuid"] == UB and conf.get("keep") == 1 a
    "session-list sync failure doesn't cancel a completed switch")
 st = m.load_state()
 ok(st.get("desktop_current") == "B" and (st.get("last_switch") or {}).get("to") == "B", "state records the switch")
+sw = [e for e in m.load_history() if e.get("k") == "switch"]
+ok(len(sw) == 1 and sw[0].get("from") == "A" and sw[0].get("to") == "B" and sw[0].get("why") == "manual",
+   f"a completed switch goes into the history (the rolled-back one does not): {sw}")
 
 # ───── 8. cduo restore ─────
 names = [p.name for p in m.list_desktop_backups()]

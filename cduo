@@ -7,11 +7,14 @@
   desktop/<名>/ 桌面版登录快照（config.json 里的 3 个 oauth 字段 + Cookies）
   cli/<名>/     每个账号专用的 Claude Code CLI 配置目录（查额度、发预热）
   backup/       每次切换前的备份
+  history.jsonl 换号、预热、续上的记录（面板「记录」页）
+  usage-cache.json  token 用量的增量扫描缓存（面板「用量」页）
   logs/         日志
 """
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import datetime as dt
 import fcntl
@@ -27,6 +30,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 import http.client
 import urllib.error
 import urllib.request
@@ -914,6 +918,7 @@ def do_ping(cfg: dict, acct: dict, reason: str) -> bool:
         return False
     if DRY_PING:
         log(f"[dry] ping {acct['name']} ({reason})", echo=True)
+        record("ping", name=acct["name"], ok=True, why=reason)
         return True
     pingdir = CDUO / "ping"
     pingdir.mkdir(parents=True, exist_ok=True)
@@ -932,10 +937,12 @@ def do_ping(cfg: dict, acct: dict, reason: str) -> bool:
         else:
             _PING_ERR[acct["name"]] = _ping_error_kind(p.stdout + p.stderr)
         log(f"ping {acct['name']} ({reason}) -> {'ok' if ok else 'FAIL'} {'' if ok else (p.stdout + p.stderr)[-300:]}")
+        record("ping", name=acct["name"], ok=ok, why=reason)
         return ok
     except Exception as e:
         _PING_ERR[acct["name"]] = "network" if isinstance(e, subprocess.TimeoutExpired) else "other"
         log(f"ping {acct['name']} error: {e}")
+        record("ping", name=acct["name"], ok=False, why=reason)
         return False
 
 
@@ -2106,7 +2113,7 @@ def tick(cfg: dict, verbose: bool = False, allow_ping: bool = True) -> dict:
             idle = {"limit": LIMIT_USER_IDLE, "expiring": 30, "quiet": QUIET_AWAY}[why]
             do_switch(cfg, plan["target"], after_turn=app_up, relaunch=app_up, resume=app_up,
                       user_idle=idle if app_up else 0, quiet=why == "quiet",
-                      max_wait=120 if why == "quiet" else 900)
+                      max_wait=120 if why == "quiet" else 900, why=why)
         except SystemExit:
             pass
         except Exception as e:
@@ -2387,12 +2394,14 @@ def cmd_resume(args, cfg):
             if ok:
                 it["state"] = "done"
                 log(f"resumed: {it.get('title') or sid}")
+                record("resume", title=it.get("title"), state="done")
             elif act == "defer":                    # 你正在用电脑，还没粘贴：晚点再试
                 waited = now() - it.get("queued_at", now())
                 if waited < 180:
                     it["state"], it["not_before"], final = "pending", now() + 20, False
                 else:
                     it["state"] = "manual"
+                    record("resume", title=it.get("title"), state="manual")
             elif act == "check":
                 # 已经粘贴、按过回车，却没在目标会话里看到这句话：不再自动重试。
                 # 重试可能把同一句话再发进别的会话，或者在输入框里叠两份。改为通知你手动处理。
@@ -2402,9 +2411,11 @@ def cmd_resume(args, cfg):
                     it["state"] = "manual"
                 log(f"resume {it['state']}: {it.get('title') or sid}"
                     + (f" (the message showed up in {elsewhere!r})" if elsewhere else ""))
+                record("resume", title=it.get("title"), state=it["state"])
             else:
                 it["state"] = "manual" if act == "manual" else "failed"
                 log(f"resume {it['state']}: {it.get('title') or sid}")
+                record("resume", title=it.get("title"), state=it["state"])
             write_json(RESUME_Q, q)
             out = {"ok": ok, "final": final, "state": it["state"], "message": it.get("message"),
                    "title": it.get("title"), "misdelivered_to": elsewhere}
@@ -2490,13 +2501,14 @@ def desktop_window_seconds(log_pos: int, timeout: float = 20):
 
 def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool = True, force: bool = False,
               resume: bool = True, user_idle: float = 0, interrupt: bool = True, max_wait: float = 900,
-              quiet: bool = False) -> None:
+              quiet: bool = False, why: str = "manual") -> None:
     """换号。
 
     after_turn：桌面版开着时先等 Claude 停下（见 wait_before_switch）。interrupt=True 时最多等 30 秒，
     还在跑的任务打断、换号后续上；需要菜单栏有辅助功能授权，没有就照旧等。
     user_idle>0：还要等你这么多秒没碰键盘鼠标再重启 Claude（自动换号用）。
     quiet=True：安静时提前换。等不到安静就放弃，不发「切换取消」。
+    why：为什么换（manual / limit / expiring / quiet），记进「记录」。
     每一步用了多久记进日志（switch timing），用来找该优化哪一步。
     """
     get_account(cfg, target)
@@ -2607,6 +2619,9 @@ def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool =
     msg = f"已切换到 {T}"
     log(f"switch {cur} -> {target} {s}" + (f" (first switch on Claude {ver})" if new_ver else "")
         + (" (quiet)" if quiet else ""))
+    # 换完马上记：统计 token 时按这条判断之后的回复算哪个号的
+    record("switch", **{"from": cur, "to": target, "why": "quiet" if quiet else why,
+                        "cut": len(cut) or None, "secs": round(sum(timing.values()), 1)})
     tip = (f"\nClaude 更新到了 {ver}，这是第一次在新版本上换号。如果打开后要求重新登录，运行 cduo restore latest"
            if new_ver else "")
     resumable = relaunch and was_running
@@ -2634,6 +2649,409 @@ def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool =
         if (st2.get("last_switch") or {}).get("to") == target:
             st2["last_switch"]["timing"] = {k: round(v, 1) for k, v in timing.items()}
     update_state(keep)
+
+
+# ───────────────────────── 记录与 token 用量 ─────────────────────────
+
+HISTORY = CDUO / "history.jsonl"        # 换号、预热、续上任务，一行一条（菜单栏「记录」页、按号统计 token 都用它）
+HISTORY_MAX = 1024 * 1024               # 超过 1MB 只留最近 4000 条
+USAGE_CACHE = CDUO / "usage-cache.json" # 本机会话记录里的 token 用量：每个文件读到哪了，以及统计结果
+USAGE_KEEP = 8 * 86400                  # 最近 8 天逐条留着去重（同一条回复会出现在好几个文件里），更早的按小时合计
+USAGE_DAYS = 182                        # 热力图看近半年
+SWITCH_WHY = {"manual": "手动切换", "limit": "额度用完，自动换号", "expiring": "先用快到期的额度",
+              "quiet": "你不在电脑前，提前换号"}
+
+# 每百万 token 的 API 价格（美元）：输入、输出、缓存读。缓存写入按输入价算：5 分钟缓存 1.25 倍，1 小时缓存 2 倍；
+# 快速模式整体 2 倍。订阅用户不按 token 付费，这里算的是「同样的用量按 API 计价要花多少」
+PRICES = {
+    "claude-fable-5-2": (8, 40, 0.20), "claude-mythos-5-2": (8, 40, 0.20),
+    "claude-fable-5-1": (10, 50, 0.25), "claude-mythos-5-1": (10, 50, 0.25),
+    "claude-fable-5": (10, 50, 1.0), "claude-mythos-5": (10, 50, 1.0),
+    "claude-opus-5-5": (4, 20, 0.20), "claude-opus-5": (5, 25, 0.50),
+    "claude-opus-4-8": (5, 25, 0.50), "claude-opus-4-7": (5, 25, 0.50), "claude-opus-4-6": (5, 25, 0.50),
+    "claude-sonnet-5-5": (2, 10, 0.10), "claude-sonnet-5": (2, 10, 0.20),
+    "claude-sonnet-4-6": (3, 15, 0.30), "claude-haiku-5-5": (0.10, 0.50, 0.01), "claude-haiku-4-5": (1, 5, 0.10),
+}
+_PRICE_KEYS = sorted(PRICES, key=len, reverse=True)    # 先配长的：claude-opus-5-5 不能被当成 claude-opus-5
+
+
+def model_price(model: str):
+    m = str(model or "")
+    return next((PRICES[k] for k in _PRICE_KEYS if m.startswith(k)), None)
+
+
+def usage_cost(model: str, inp: int, out: int, cw5: int, cw1: int, cr: int, fast: bool = False) -> float:
+    """按 API 价估算的花费（美元）。认不出的模型算 0。"""
+    p = model_price(model)
+    if not p:
+        return 0.0
+    pi, po, pr = p
+    c = (inp * pi + cw5 * pi * 1.25 + cw1 * pi * 2 + cr * pr + out * po) / 1e6
+    return c * 2 if fast else c
+
+
+def _rec_cost(r: list) -> float:
+    return usage_cost(r[1], r[3], r[4], r[5], r[6], r[7], bool(r[8]))
+
+
+def fmt_tokens(n) -> str:
+    n = float(n or 0)
+    for div, unit in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= div:
+            v = n / div
+            return f"{v:.1f}{unit}" if v < 100 else f"{v:.0f}{unit}"
+    return f"{n:.0f}"
+
+
+def _seed_history() -> list:
+    """第一次用记录功能时，从日志里把以前的换号、预热、续上找回来（日志会轮转，所以只能找回最近的）。"""
+    out, pending = [], {}
+    for name in ("cduo.log.1", "cduo.log"):
+        try:
+            lines = (LOGDIR / name).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            m = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (.*)$", line)
+            if not m:
+                continue
+            try:
+                t = dt.datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S").timestamp()
+            except ValueError:
+                continue
+            msg = m[2]
+            if (mm := re.match(r"auto-switch to (\S+) \((\w+):", msg)):
+                pending[mm[1]] = (t, mm[2])
+            elif (mm := re.match(r"switch (\S+) -> (\S+) \{", msg)):
+                why = "quiet" if msg.endswith(" (quiet)") else "manual"
+                p = pending.pop(mm[2], None)
+                if p and t - p[0] < 1800:
+                    why = p[1]
+                out.append({"t": t, "k": "switch", "from": None if mm[1] == "None" else mm[1], "to": mm[2], "why": why})
+            elif (mm := re.match(r"ping (\S+) \((.*)\) -> (ok|FAIL)", msg)):
+                out.append({"t": t, "k": "ping", "name": mm[1], "ok": mm[3] == "ok", "why": mm[2]})
+            elif (mm := re.match(r"resumed: (.*)$", msg)):
+                out.append({"t": t, "k": "resume", "title": mm[1], "state": "done"})
+            elif (mm := re.match(r"resume (manual|failed|misdelivered): (.*?)(?: \(the message showed up in .*\))?$", msg)):
+                out.append({"t": t, "k": "resume", "title": mm[2], "state": mm[1]})
+    return out
+
+
+def _same_event(a: dict, b: dict) -> bool:
+    keys = ("k", "to", "from", "name", "title")
+    return abs(a.get("t", 0) - b.get("t", 0)) < 5 and all(a.get(k) == b.get(k) for k in keys)
+
+
+def _ensure_history(new: dict | None = None) -> None:
+    """没有记录文件就先从日志找回以前的。new：马上要记的那条，日志里刚写过它，找回时跳过，免得记两遍。"""
+    if HISTORY.exists():
+        return
+    CDUO.mkdir(parents=True, exist_ok=True)
+    seeded = [e for e in _seed_history() if not (new and _same_event(e, new))]
+    tmp = HISTORY.with_name(f".{HISTORY.name}.tmp.{os.getpid()}")
+    tmp.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in seeded), encoding="utf-8")
+    os.replace(tmp, HISTORY)
+
+
+def record(kind: str, **data) -> None:
+    """记一条事件。出错不影响正事。"""
+    try:
+        e = dict({"t": round(now(), 1), "k": kind}, **{k: v for k, v in data.items() if v is not None})
+        with file_lock("history"):
+            _ensure_history(e)
+            if HISTORY.stat().st_size > HISTORY_MAX:
+                keep = HISTORY.read_text(encoding="utf-8", errors="replace").splitlines()[-4000:]
+                tmp = HISTORY.with_name(f".{HISTORY.name}.tmp.{os.getpid()}")
+                tmp.write_text("".join(x + "\n" for x in keep), encoding="utf-8")
+                os.replace(tmp, HISTORY)
+            with open(HISTORY, "a", encoding="utf-8") as f:
+                f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log(f"record {kind} failed: {e}")
+
+
+def load_history() -> list:
+    try:
+        with file_lock("history"):
+            _ensure_history()
+            lines = HISTORY.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    out = []
+    for x in lines:
+        with contextlib.suppress(ValueError):
+            e = json.loads(x)
+            if isinstance(e, dict) and isinstance(e.get("t"), (int, float)):
+                out.append(e)
+    return sorted(out, key=lambda e: e["t"])
+
+
+def switch_timeline(st: dict | None = None):
+    """([(换号时间, 换到的号)], 最早一次换号之前用的号)：用来判断某个时刻桌面版登的是哪个号。"""
+    ev = [e for e in load_history() if e.get("k") == "switch" and e.get("to")]
+    if not ev:
+        return [], (st or load_state()).get("desktop_current") or ""
+    return [(e["t"], e["to"]) for e in ev], ev[0].get("from") or ""
+
+
+def _acct_at(times: list, tl: list, before: str, ts: float) -> str:
+    i = bisect.bisect_right(times, ts)
+    return tl[i - 1][1] if i else before
+
+
+def _usage_sources(cfg: dict) -> list:
+    """[(目录, 归属)]：桌面版和终端共用的会话目录归属为 None（按当时登的号算）；各号专用的 CLI 目录直接归它。"""
+    seen, out = set(), []
+    for d in cfg.get("projects_dirs") or []:
+        p = os.path.realpath(os.path.expanduser(d))
+        if p not in seen and os.path.isdir(p):
+            seen.add(p)
+            out.append((p, None))
+    for a in cfg.get("accounts") or []:
+        if not a.get("cli_dir"):
+            continue
+        p = os.path.realpath(os.path.join(os.path.expanduser(a["cli_dir"]), "projects"))
+        if p not in seen and os.path.isdir(p):
+            seen.add(p)
+            out.append((p, a["name"]))
+    return out
+
+
+def _scan_file(path: str, off: int, acct, recent: dict, cutoff: float, timeline) -> int:
+    """从 off 往后读完整的行，把带用量的回复记进 recent。返回读到的位置（只算完整的行）。"""
+    times, tl, before = timeline
+    try:
+        with open(path, "rb") as f:
+            f.seek(off)
+            for line in f:
+                if not line.endswith(b"\n"):
+                    break                       # 还没写完的一行，下次再读
+                off += len(line)
+                if b'"usage"' not in line or b'"assistant"' not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict) or e.get("type") != "assistant":
+                    continue
+                m = e.get("message") or {}
+                u = m.get("usage")
+                model = m.get("model") or "?"
+                if not isinstance(u, dict) or model == "<synthetic>":
+                    continue
+                ts = parse_iso(e.get("timestamp"))
+                if not ts or ts < cutoff:       # 已经并进小时合计的时间段：多半是别的文件抄过来的旧记录
+                    continue
+                key = f"{m['id']}:{e.get('requestId')}" if m.get("id") else str(e.get("uuid"))
+                cc = u.get("cache_creation") if isinstance(u.get("cache_creation"), dict) else {}
+                cw1 = int(cc.get("ephemeral_1h_input_tokens") or 0)
+                row = [int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0),
+                       max(int(u.get("cache_creation_input_tokens") or 0) - cw1, 0), cw1,
+                       int(u.get("cache_read_input_tokens") or 0)]
+                r = recent.get(key)
+                if r:                           # 同一条回复：分段写的那几行取最大的数
+                    for i in range(5):
+                        r[3 + i] = max(r[3 + i], row[i])
+                    continue
+                a = acct if acct is not None else _acct_at(times, tl, before, ts)
+                recent[key] = [round(ts, 1), model, a] + row + [1 if u.get("speed") == "fast" else 0]
+    except OSError:
+        pass
+    return off
+
+
+def scan_usage(cfg: dict) -> dict:
+    """增量统计本机会话记录里的 token：每个文件只读新增的部分。第一次要把全部记录读一遍（几秒）。"""
+    with file_lock("usage"):
+        try:
+            c = read_json(USAGE_CACHE, {}) or {}
+        except RuntimeError:
+            c = {}
+        if c.get("v") != 1:
+            c = {"v": 1, "files": {}, "recent": {}, "hours": {}, "cutoff": 0}
+        files, recent, hours = c["files"], c["recent"], c["hours"]
+        cutoff = c.get("cutoff") or 0
+        desktop = {str(d.get("cliSessionId") or "") for d in _all_pointers()}
+        tl, before = switch_timeline()
+        timeline = ([t for t, _ in tl], tl, before)
+        alive, changed = set(), False
+        for base, owner in _usage_sources(cfg):
+            for root, _dirs, names in os.walk(base):
+                for n in names:
+                    if not n.endswith(".jsonl"):
+                        continue
+                    p = os.path.join(root, n)
+                    alive.add(p)
+                    try:
+                        s = os.stat(p)
+                    except OSError:
+                        continue
+                    prev = files.get(p)
+                    off = prev[1] if prev and prev[0] == s.st_ino and prev[1] <= s.st_size else 0
+                    if off == s.st_size:
+                        continue
+                    if owner:
+                        acct = owner
+                    else:                       # 桌面版的会话按当时登的号算；终端里的 claude 用的是哪个号认不出来
+                        sid = os.path.basename(os.path.dirname(root)) if os.path.basename(root) == "subagents" else n[:-6]
+                        acct = None if sid in desktop else ""
+                    cur = [s.st_ino, _scan_file(p, off, acct, recent, cutoff, timeline)]
+                    if cur != prev:             # 只多了没写完的半行：什么都没读到，不算变化
+                        files[p] = cur
+                        changed = True
+        for p in [p for p in files if p not in alive]:
+            del files[p]
+            changed = True
+        new_cut = (now() - USAGE_KEEP) // 3600 * 3600     # 按整点往前挪，一小时最多重写一次
+        for k in [k for k, r in recent.items() if r[0] < new_cut]:
+            r = recent.pop(k)
+            h = hours.setdefault(f"{int(r[0] // 3600)}|{r[1]}|{r[2]}", [0, 0, 0, 0, 0, 0.0, 0])
+            for i in range(5):
+                h[i] += r[3 + i]
+            h[5] = round(h[5] + _rec_cost(r), 6)
+            h[6] += 1
+            changed = True
+        if new_cut > cutoff:
+            c["cutoff"] = new_cut
+            changed = True
+        if changed:
+            write_json(USAGE_CACHE, c, indent=None)
+        return c
+
+
+def usage_summary(cfg: dict, c: dict, st: dict | None = None) -> dict:
+    st = st or load_state()
+    t_now = now()
+    today0 = dt.datetime.combine(dt.date.today(), dt.time()).timestamp()
+    starts = {"today": today0, "d7": today0 - 6 * 86400, "d30": today0 - 29 * 86400, "all": 0}
+    tot = {k: {"tokens": 0, "cost": 0.0} for k in starts}
+    parts30 = [0, 0, 0, 0]          # 近 30 天：输入、输出、缓存写入、缓存读
+    days, models, last24 = {}, {}, [0] * 24
+    names = [a["name"] for a in cfg["accounts"]]
+    per = {n: {"today": 0, "d7": 0, "cost7": 0.0, "window": 0, "week": 0} for n in names + [""]}
+    win = {}
+    for a in cfg["accounts"]:
+        raw = st["accounts"].get(a["name"], {}) or {}
+        r = shown_resets(as_shown(raw))
+        w = raw.get("weekly_resets_at")
+        win[a["name"]] = (r - WINDOW if r else None, w - 7 * 86400 if w else None)
+    day_of = {}
+
+    def add(ts, model, acct, row, cost):
+        toks = sum(row)
+        hr = int(ts // 3600)
+        d = day_of.get(hr) or day_of.setdefault(hr, dt.date.fromtimestamp(hr * 3600).isoformat())
+        dd = days.setdefault(d, [0, 0.0])
+        dd[0] += toks
+        dd[1] += cost
+        for k, s in starts.items():
+            if ts >= s:
+                tot[k]["tokens"] += toks
+                tot[k]["cost"] += cost
+        if ts >= starts["d30"]:
+            mm = models.setdefault(model, [0, 0.0])
+            mm[0] += toks
+            mm[1] += cost
+            parts30[0] += row[0]
+            parts30[1] += row[1]
+            parts30[2] += row[2] + row[3]
+            parts30[3] += row[4]
+        i = int((ts - (t_now - 86400)) // 3600)
+        if 0 <= i < 24:
+            last24[i] += toks
+        p = per.get(acct) or per[""]
+        if ts >= today0:
+            p["today"] += toks
+        if ts >= starts["d7"]:
+            p["d7"] += toks
+            p["cost7"] += cost
+        w5, wk = win.get(acct, (None, None))
+        if w5 and ts >= w5:
+            p["window"] += toks
+        if wk and ts >= wk:
+            p["week"] += toks
+
+    for k, h in (c.get("hours") or {}).items():
+        hr, model, acct = k.split("|", 2)
+        add(int(hr) * 3600, model, acct, h[:5], h[5])
+    for r in (c.get("recent") or {}).values():
+        add(r[0], r[1], r[2], r[3:8], _rec_cost(r))
+    first = (dt.date.today() - dt.timedelta(days=USAGE_DAYS - 1)).isoformat()
+    accts = [dict(per[n], name=n, label=lbl(cfg, n)) for n in names]
+    if per[""]["d7"]:
+        accts.append(dict(per[""], name="", label="其他（终端等）"))
+    for a in accts:
+        a["cost7"] = round(a["cost7"], 2)
+    return {"updated": t_now, "since": min(days) if days else None,
+            **{k: {"tokens": v["tokens"], "cost": round(v["cost"], 2)} for k, v in tot.items()},
+            "parts30": parts30,
+            "daily": [[d, v[0], round(v[1], 3)] for d, v in sorted(days.items()) if d >= first],
+            "last24": last24,
+            "models": [{"model": k, "tokens": v[0], "cost": round(v[1], 2)}
+                       for k, v in sorted(models.items(), key=lambda x: -x[1][0])][:6],
+            "accounts": accts}
+
+
+def history_view(cfg: dict, limit: int = 80) -> list:
+    """给人看的记录，最新的在前。"""
+    out = []
+    for e in reversed(load_history()):
+        k, ok, detail = e.get("k"), True, ""
+        if k == "switch":
+            text = f"{lbl(cfg, e.get('from'))} → {lbl(cfg, e.get('to'))}"
+            detail = SWITCH_WHY.get(e.get("why"), "切换")
+            if e.get("cut"):
+                detail += f"，换号后续上 {e['cut']} 个任务"
+        elif k == "ping":
+            ok = bool(e.get("ok"))
+            text = f"{lbl(cfg, e.get('name'))} " + ("开始计时" if ok else "预热失败")
+            why = str(e.get("why") or "")
+            m = re.search(r"（(.*)）", why)
+            gap = ""
+            if m:      # 「与上一个号错开 2h30m」→「与上一个号错开 2 小时 30 分」
+                gap = re.sub(r"(\d+)h(\d+)m", r"\1 小时 \2 分", m[1])
+                gap = "，" + re.sub(r"(\d+)h\b", r"\1 小时", re.sub(r"\b(\d+)m\b", r"\1 分钟", gap))
+            detail = "手动预热" if why == "手动" else "提前计时" + gap
+        elif k == "resume":
+            st_ = e.get("state")
+            ok = st_ == "done"
+            text = f"续上「{e.get('title') or '会话'}」"
+            detail = {"done": "已自动发送「继续」", "manual": "没能自动发送，已提醒你手动续上",
+                      "misdelivered": "可能发到了别的会话，已提醒你检查"}.get(st_, "没有续上")
+        else:
+            continue
+        out.append({"t": e["t"], "kind": k, "text": text, "detail": detail, "ok": ok})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _ljust(text, width):
+    """按终端显示宽度左对齐：中文字占两格。"""
+    w = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+    return text + " " * max(0, width - w)
+
+
+def cmd_usage(args, cfg):
+    s = usage_summary(cfg, scan_usage(cfg))
+    if args.json:
+        print(json.dumps({"usage": s, "history": history_view(cfg)}, ensure_ascii=False))
+        return
+    print(f"{C['b']}token 用量{C['r']}（本机 Claude Code 会话记录，花费按 API 价估算）")
+    for k, name in (("today", "今天"), ("d7", "近 7 天"), ("d30", "近 30 天"), ("all", "累计")):
+        print(f"  {_ljust(name, 8)} {fmt_tokens(s[k]['tokens']):>7}   ${s[k]['cost']:,.2f}")
+    if s["accounts"]:
+        print(f"{C['b']}各号近 7 天{C['r']}")
+        lw = max(8, *(len(a["label"]) * 2 for a in s["accounts"]))
+        for a in s["accounts"]:
+            extra = f"   本窗口 {fmt_tokens(a['window'])}" if a["window"] else ""
+            print(f"  {_ljust(a['label'], lw)} {fmt_tokens(a['d7']):>7}   ${a['cost7']:,.2f}{extra}")
+    h = history_view(cfg, 8)
+    if h:
+        print(f"{C['b']}最近的记录{C['r']}")
+        for e in h:
+            print(f"  {dt.datetime.fromtimestamp(e['t']):%m-%d %H:%M}  {e['text']}  {C['d']}{e['detail']}{C['r']}")
 
 
 # ───────────────────────── 命令 ─────────────────────────
@@ -3639,6 +4057,8 @@ def main():
     p.add_argument("action", choices=["install", "uninstall", "status", "login-on", "login-off"])
     p.add_argument("--no-menubar", action="store_true")
     sub.add_parser("doctor", help="自检")
+    p = sub.add_parser("usage", help="本机 Claude Code 的 token 用量（按号、按天）、按 API 价估算的花费、换号记录")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("resume", help="续上被额度打断的任务：resume last（测试）/ next / check ID")
     p.add_argument("action", nargs="?", default="queue")
     p.add_argument("session", nargs="?")
@@ -3656,7 +4076,7 @@ def main():
             "capture": cmd_capture, "desktop-login": cmd_desktop_login, "ping": cmd_ping, "sync": cmd_sync,
             "tick": cmd_tick, "config": cmd_config, "agents": cmd_agents, "doctor": cmd_doctor,
             "rename": cmd_rename, "pin-org": cmd_pin_org, "resume": cmd_resume, "login-desktop": cmd_login_desktop,
-            "restore": cmd_restore, "remove": cmd_remove, "prewarm": cmd_prewarm}
+            "restore": cmd_restore, "remove": cmd_remove, "prewarm": cmd_prewarm, "usage": cmd_usage}
     if not args.cmd:
         args = ap.parse_args(["status"])
     try:

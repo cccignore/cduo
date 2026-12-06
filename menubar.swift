@@ -15,8 +15,7 @@ let cduoBin: String = {
 let procEnv = ProcessInfo.processInfo.environment
 let dumpMode = procEnv["CDUO_MENUBAR_DUMP"] == "1"
 let previewDir = procEnv["CDUO_PREVIEW_DIR"]
-let panelWidth: CGFloat = 348
-let cardsScrollHeight: CGFloat = 460   // 超过 4 个号时卡片区域的高度：两行多一点，看得出下面还有
+let panelWidth: CGFloat = 384
 
 // MARK: - 工具
 
@@ -135,6 +134,7 @@ struct Acct: Identifiable, Equatable {
     var errorKind: String? = nil          // login / network / denied / ratelimit / server / other
     var staleUtil: Double? = nil, okAt: Double? = nil   // 读不到时：上次读到的数、什么时候读到的
     var weekly: Double? = nil, eta: Double? = nil       // 本周已用、按现在的速度几点用完
+    var weeklyResetsAt: Double? = nil
     var prewarm = true
     var pingFailKind: String? = nil, pingRetryAt: Double? = nil
     var display: String { label.isEmpty ? name : label }
@@ -164,6 +164,93 @@ struct Event: Identifiable {
     let time: Double
     let icon: String
     let text: String
+}
+
+// MARK: 用量与记录（cduo usage --json）
+
+func num(_ v: Any?) -> Double { (v as? NSNumber)?.doubleValue ?? 0 }
+
+struct UsageTotal { var tokens = 0.0, cost = 0.0 }
+struct UsageAcct: Identifiable {
+    var id: String { name }
+    var name = "", label = ""
+    var today = 0.0, d7 = 0.0, cost7 = 0.0, window = 0.0, week = 0.0
+}
+struct UsageModel: Identifiable {
+    var id: String { model }
+    var model = ""
+    var tokens = 0.0, cost = 0.0
+}
+
+/// 本机 Claude Code 会话记录里的 token 用量（cduo 增量统计，花费按 API 价估算）
+struct Usage {
+    var today = UsageTotal(), d7 = UsageTotal(), d30 = UsageTotal(), all = UsageTotal()
+    var since: String? = nil
+    var parts30: [Double] = [0, 0, 0, 0]                       // 近 30 天：输入、输出、缓存写入、缓存读
+    var daily: [String: (tokens: Double, cost: Double)] = [:]  // "2026-12-06" → 当天
+    var last24: [Double] = []
+    var models: [UsageModel] = []
+    var accounts: [UsageAcct] = []
+    var updated = 0.0
+
+    func acct(_ name: String) -> UsageAcct? { accounts.first { $0.name == name } }
+
+    init() {}
+    init(_ j: [String: Any]) {
+        func total(_ k: String) -> UsageTotal {
+            let d = j[k] as? [String: Any] ?? [:]
+            return UsageTotal(tokens: num(d["tokens"]), cost: num(d["cost"]))
+        }
+        today = total("today"); d7 = total("d7"); d30 = total("d30"); all = total("all")
+        since = j["since"] as? String
+        parts30 = (j["parts30"] as? [Any] ?? []).map { num($0) }
+        for row in j["daily"] as? [[Any]] ?? [] where row.count >= 3 {
+            if let d = row[0] as? String { daily[d] = (num(row[1]), num(row[2])) }
+        }
+        last24 = (j["last24"] as? [Any] ?? []).map { num($0) }
+        models = (j["models"] as? [[String: Any]] ?? []).map {
+            UsageModel(model: $0["model"] as? String ?? "?", tokens: num($0["tokens"]), cost: num($0["cost"]))
+        }
+        accounts = (j["accounts"] as? [[String: Any]] ?? []).map {
+            UsageAcct(name: $0["name"] as? String ?? "", label: $0["label"] as? String ?? "",
+                      today: num($0["today"]), d7: num($0["d7"]), cost7: num($0["cost7"]),
+                      window: num($0["window"]), week: num($0["week"]))
+        }
+        updated = num(j["updated"])
+    }
+}
+
+struct HistItem: Identifiable {
+    let id = UUID()
+    let t: Double
+    let kind: String, text: String, detail: String
+    let ok: Bool
+}
+
+/// 12.6M、3.6B
+func fmtTokens(_ n: Double) -> String {
+    for (div, unit) in [(1e9, "B"), (1e6, "M"), (1e3, "K")] where n >= div {
+        let v = n / div
+        return String(format: v < 100 ? "%.1f%@" : "%.0f%@", v, unit)
+    }
+    return String(format: "%.0f", n)
+}
+
+/// $6,532（上千不要角分）、$10.18
+func fmtMoney(_ v: Double) -> String {
+    let f = NumberFormatter()
+    f.numberStyle = .decimal
+    f.maximumFractionDigits = v >= 1000 ? 0 : 2
+    f.minimumFractionDigits = v >= 1000 ? 0 : 2
+    return "$" + (f.string(from: NSNumber(value: v)) ?? String(format: "%.2f", v))
+}
+
+/// claude-opus-5-5 → Opus 5.5
+func modelName(_ id: String) -> String {
+    let parts = (id.hasPrefix("claude-") ? String(id.dropFirst(7)) : id).split(separator: "-").map(String.init)
+    guard let fam = parts.first, !fam.isEmpty else { return id }
+    let ver = parts.dropFirst().filter { $0.count <= 2 && Int($0) != nil }
+    return fam.prefix(1).uppercased() + fam.dropFirst() + (ver.isEmpty ? "" : " " + ver.joined(separator: "."))
 }
 
 final class Model: ObservableObject {
@@ -207,6 +294,20 @@ final class Model: ObservableObject {
     @Published var notifyExpiring = false
     @Published var autoOnLimit = true
     @Published var quietSwitch = true
+    @Published var updated: Double? = nil
+    @Published var usage: Usage? = nil
+    @Published var history: [HistItem] = []
+    @Published var usageLoading = false
+    @Published var usageError: String? = nil
+    var usageAt = 0.0
+    /// 上次看的是哪一页（账号 / 用量 / 记录），下次打开还在这页
+    @Published var tab: String = dumpMode ? "accounts" : (UserDefaults.standard.string(forKey: "panelTab") ?? "accounts") {
+        didSet { if !dumpMode { UserDefaults.standard.set(tab, forKey: "panelTab") } }
+    }
+    /// 面板外观：dark 始终深色玻璃，system 跟随系统
+    @Published var theme: String = UserDefaults.standard.string(forKey: "panelTheme") ?? "dark" {
+        didSet { if !dumpMode { UserDefaults.standard.set(theme, forKey: "panelTheme") } }
+    }
     var onSwitchError: ((String) -> Void)?
 
     /// 当前号按现在的速度 1 小时内会用完（而且在刷新之前）：返回预计时间
@@ -277,10 +378,12 @@ final class Model: ObservableObject {
                         hasProfile: $0["has_profile"] as? Bool ?? false, current: $0["desktop_current"] as? Bool ?? false,
                         errorKind: $0["error_kind"] as? String, staleUtil: $0["stale_util"] as? Double,
                         okAt: $0["ok_at"] as? Double, weekly: $0["weekly_util"] as? Double, eta: $0["eta"] as? Double,
+                        weeklyResetsAt: $0["weekly_resets_at"] as? Double,
                         prewarm: $0["prewarm"] as? Bool ?? true,
                         pingFailKind: pf?["kind"] as? String, pingRetryAt: pf?["retry_at"] as? Double)
         }
         netDownSince = j["net_down_since"] as? Double
+        updated = j["updated"] as? Double
         configured = !accts.isEmpty
         version = j["version"] as? String ?? ""
         let rec = j["recommend"] as? [String: Any] ?? [:]
@@ -329,6 +432,36 @@ final class Model: ObservableObject {
         }
     }
 
+    /// 统计 token 用量、读换号记录。增量统计很快，但第一次要把全部会话记录读一遍（几秒）
+    func refreshUsage(force: Bool = false) {
+        if usageLoading || (!force && Date().timeIntervalSince1970 - usageAt < 60) { return }
+        usageLoading = true
+        runCduo(["usage", "--json"]) { [weak self] out, code in
+            guard let self = self else { return }
+            self.usageLoading = false
+            if !self.applyUsage(out) {
+                self.usageError = "没能读到用量：" + (out.split(separator: "\n").last.map(String.init) ?? "cduo 没有输出")
+                    + (code == 2 ? "（cduo 版本太旧，重新运行 install.sh 升级）" : "")
+            }
+        }
+    }
+
+    @discardableResult
+    func applyUsage(_ out: String) -> Bool {
+        guard let line = out.split(separator: "\n").last(where: { $0.hasPrefix("{") }),
+              let data = line.data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let u = j["usage"] as? [String: Any] else { return false }
+        usage = Usage(u)
+        history = (j["history"] as? [[String: Any]] ?? []).map {
+            HistItem(t: num($0["t"]), kind: $0["kind"] as? String ?? "", text: $0["text"] as? String ?? "",
+                     detail: $0["detail"] as? String ?? "", ok: $0["ok"] as? Bool ?? true)
+        }
+        usageError = nil
+        usageAt = Date().timeIntervalSince1970
+        return true
+    }
+
     func set(_ key: String, _ value: String) {
         runCduo(["config", key, value]) { [weak self] _, _ in self?.refresh(network: false) }
     }
@@ -356,42 +489,124 @@ final class Model: ObservableObject {
         runCduo(["switch", name, "--after-turn"]) { [weak self] out, code in
             if code != 0 { self?.onSwitchError?(out.split(separator: "\n").last.map(String.init) ?? "切换没有完成") }
             self?.refresh(network: true)
+            self?.refreshUsage(force: true)
         }
     }
 }
 
 // MARK: - 视觉组件
 
-func levelColors(_ u: Double?) -> [Color] {
-    guard let u = u else { return [Color.gray.opacity(0.5), Color.gray.opacity(0.5)] }
-    if u < 70 { return [Color(red: 0.20, green: 0.78, blue: 0.55), Color(red: 0.16, green: 0.62, blue: 0.86)] }
-    if u < 90 { return [Color(red: 1.0, green: 0.72, blue: 0.20), Color(red: 0.98, green: 0.50, blue: 0.20)] }
-    return [Color(red: 1.0, green: 0.42, blue: 0.35), Color(red: 0.90, green: 0.20, blue: 0.35)]
+/// macOS 26 起用系统的液态玻璃；更早的系统、以及自检截图（离屏渲染画不出玻璃）用半透明底代替
+let useGlass: Bool = {
+    if #available(macOS 26.0, *) { return !dumpMode }
+    return false
+}()
+
+/// 剩余额度的颜色：还多是绿色，剩不到 30% 琥珀色，不到 10% 红色，读不到是灰色
+func quotaColors(_ used: Double?) -> [Color] {
+    guard let u = used else { return [Color.gray.opacity(0.7), Color.gray.opacity(0.45)] }
+    if u < 70 { return [Color(red: 0.19, green: 0.84, blue: 0.40), Color(red: 0.22, green: 0.86, blue: 0.70)] }
+    if u < 90 { return [Color(red: 1.0, green: 0.80, blue: 0.26), Color(red: 1.0, green: 0.56, blue: 0.22)] }
+    return [Color(red: 1.0, green: 0.45, blue: 0.40), Color(red: 0.93, green: 0.22, blue: 0.36)]
 }
 
-struct Ring: View {
-    let util: Double?
-    let size: CGFloat
+func remainingText(_ used: Double) -> String { "\(Int(max(0, 100 - used).rounded()))" }
+
+extension View {
+    /// 卡片：叠在玻璃面板上的一层半透明底，顶部描一道亮边，像嵌进去的一块玻璃
+    func card(_ radius: CGFloat = 16, glow: Color? = nil) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return self
+            .background(shape.fill(Color.primary.opacity(0.055)))
+            .background(glow.map { c in
+                shape.fill(RadialGradient(colors: [c.opacity(0.20), c.opacity(0)], center: .topLeading, startRadius: 0, endRadius: 280))
+            })
+            .overlay(shape.strokeBorder(LinearGradient(colors: [Color.white.opacity(0.20), Color.white.opacity(0.03)],
+                                                       startPoint: .top, endPoint: .bottom), lineWidth: 0.8))
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.05), lineWidth: 0.5))
+    }
+}
+
+/// 玻璃胶囊：macOS 26 起是可交互的液态玻璃（悬停、按下有反馈），之前是半透明胶囊
+struct GlassCapsule: ViewModifier {
+    var tint: Color? = nil
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            if useGlass {
+                content.glassEffect(tint.map { Glass.regular.tint($0).interactive() } ?? Glass.regular.interactive(), in: Capsule())
+            } else { fallback(content) }
+        } else { fallback(content) }
+    }
+    @ViewBuilder func fallback(_ content: Content) -> some View {
+        content
+            .background(Capsule().fill(tint ?? Color.primary.opacity(0.09)))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(tint == nil ? 0.12 : 0.28), lineWidth: 0.6))
+    }
+}
+
+struct GlassButtonStyle: ButtonStyle {
+    var tint: Color? = nil
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundColor(tint == nil ? .primary : .white)
+            .padding(.horizontal, 11).padding(.vertical, 5)
+            .contentShape(Capsule())
+            .modifier(GlassCapsule(tint: tint))
+            .opacity(configuration.isPressed ? 0.7 : 1)
+    }
+}
+
+struct IconButton: View {
+    let icon: String, help: String, action: () -> Void
     var body: some View {
-        let frac = CGFloat(min(max((util ?? 0) / 100, 0), 1))
-        let cols = levelColors(util)
-        ZStack {
-            Circle().stroke(Color.primary.opacity(0.08), lineWidth: 8)
-            Circle()
-                .trim(from: 0, to: max(frac, util == nil ? 0 : 0.012))
-                .stroke(AngularGradient(gradient: Gradient(colors: cols + [cols[0]]), center: .center),
-                        style: StrokeStyle(lineWidth: 8, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-            VStack(spacing: 0) {
-                if let u = util {
-                    HStack(alignment: .firstTextBaseline, spacing: 0) {
-                        Text(String(format: "%.0f", u)).font(.system(size: 22, weight: .semibold, design: .rounded))
-                        Text("%").font(.system(size: 12, weight: .semibold, design: .rounded))
-                    }
-                    Text("已用").font(.system(size: 10)).foregroundColor(.secondary)
-                } else {
-                    Image(systemName: "exclamationmark.triangle").font(.system(size: 18)).foregroundColor(.orange)
+        Button(action: action) {
+            Image(systemName: icon).font(.system(size: 12, weight: .semibold))
+                .frame(width: 28, height: 28).contentShape(Circle())
+        }
+        .buttonStyle(.plain).modifier(GlassCapsule()).help(help)
+    }
+}
+
+/// 进度条：渐变填充，额度条带一点同色的光晕
+struct Meter: View {
+    let frac: Double
+    let colors: [Color]
+    var height: CGFloat = 6
+    var glow = true
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.10))
+                if frac > 0.001 {
+                    Capsule()
+                        .fill(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
+                        .frame(width: max(height, g.size.width * CGFloat(min(frac, 1))))
+                        .shadow(color: (colors.last ?? .green).opacity(glow ? 0.55 : 0), radius: 6)
                 }
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+/// 小圆环：弧长是剩余额度，中间写剩余百分比
+struct MiniGauge: View {
+    let used: Double?
+    var size: CGFloat = 40
+    var body: some View {
+        let cols = quotaColors(used)
+        let rem = used.map { max(0, 100 - $0) / 100 } ?? 0
+        ZStack {
+            Circle().stroke(Color.primary.opacity(0.10), lineWidth: 4)
+            Circle()
+                .trim(from: 0, to: CGFloat(rem))
+                .stroke(AngularGradient(colors: cols + [cols[0]], center: .center), style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            if let u = used {
+                Text(remainingText(u)).font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit()
+            } else {
+                Image(systemName: "exclamationmark").font(.system(size: 13, weight: .bold)).foregroundColor(.orange)
             }
         }
         .frame(width: size, height: size)
@@ -404,114 +619,9 @@ struct Pill: View {
     var body: some View {
         Text(text).font(.system(size: 10, weight: .semibold))
             .padding(.horizontal, 7).padding(.vertical, 2.5)
-            .background(Capsule().fill(color.opacity(0.16)))
+            .background(Capsule().fill(color.opacity(0.18)))
+            .overlay(Capsule().strokeBorder(color.opacity(0.30), lineWidth: 0.5))
             .foregroundColor(color)
-    }
-}
-
-struct AccountCard: View {
-    @ObservedObject var m: Model
-    let a: Acct
-    var recommended: Bool { (m.recAction == "switch" || m.recAction == "need_login") && m.recTarget == a.name }
-    /// 需要你动手的推荐（快用完、要登录）用橙色强调；「快到期，可以先用」只轻轻提示一下
-    var urgent: Bool { recommended && (m.recUrgent || m.recAction == "need_login") }
-
-    var subtitle: String {
-        if a.util == nil { return errorText(a.errorKind) }
-        if !a.hasProfile && !a.current { return "还没在桌面版登录" }
-        return a.running ? "\(hhmm(a.resetsAt)) 刷新" : "满额 · 未开始计时"
-    }
-
-    /// 第二行小字：按重要程度只显示一条
-    var detail: (String, Color)? {
-        if let e = a.eta { return ("按现在的速度约 \(hhmm(e)) 用完", .orange) }
-        if let k = a.pingFailKind, a.util != nil {
-            let why = ["network": "网络", "denied": "请求被拒", "ratelimit": "限流", "login": "要登录"][k] ?? "出错"
-            return ("预热失败（\(why)），" + (a.pingRetryAt.map { "\(hhmm($0)) 再试" } ?? "稍后再试"), .orange)
-        }
-        if a.util == nil, a.staleUtil != nil, let t = a.okAt { return ("显示的是 \(ago(t))前的数据", .secondary) }
-        return nil
-    }
-
-    /// 第三行小字：周额度、是否参与预热
-    var extra: String? {
-        var parts: [String] = []
-        if let w = a.weekly, w >= 1 { parts.append("本周已用 \(Int(w.rounded()))%") }
-        if !a.prewarm { parts.append("不参与预热") }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
-    var body: some View {
-        VStack(spacing: 10) {
-            HStack {
-                Text(a.display).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                Spacer(minLength: 4)
-                if a.current { Pill(text: "使用中") }
-                else if urgent { Pill(text: "推荐", color: .orange) }
-                else if recommended { Pill(text: "可先用", color: .gray) }
-            }
-            Ring(util: a.util ?? a.staleUtil, size: 78)
-                .opacity(a.util == nil && a.staleUtil != nil ? 0.4 : 1)   // 读不到时显示上次的数，变淡
-            VStack(spacing: 3) {
-                Text(subtitle).font(.system(size: 11))
-                    .foregroundColor(a.util == nil || (!a.hasProfile && !a.current) ? .orange : .secondary)
-                if let d = detail {
-                    Text(d.0).font(.system(size: 10)).foregroundColor(d.1).lineLimit(1).minimumScaleFactor(0.8)
-                }
-                if let x = extra { Text(x).font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1) }
-            }
-            action
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.primary.opacity(a.current ? 0.07 : 0.035))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(a.current ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.06), lineWidth: a.current ? 1.5 : 1)
-        )
-    }
-
-    @ViewBuilder var action: some View {
-        if a.util == nil {
-            if a.errorKind == "login" {          // 只有登录真失效了才让你去重新登录
-                Button("重新登录") { openInTerminal("login \(a.name)") }
-                    .buttonStyle(.bordered).controlSize(.small)
-            } else {                             // 网络、代理、限流：重新登录解决不了，重试就好
-                Button { m.refresh(network: true) } label: { Label("重试", systemImage: "arrow.clockwise") }
-                    .buttonStyle(.bordered).controlSize(.small).disabled(m.refreshing)
-            }
-        } else if a.current {
-            Text(m.mode == "idle" ? "用完自动换走" : "正在使用")
-                .font(.system(size: 11)).foregroundColor(.secondary).frame(height: 22)
-        } else if m.switchingTo != nil {
-            ProgressView().controlSize(.small).frame(height: 22)
-        } else if m.confirmFor == a.name {
-            HStack(spacing: 6) {
-                Button("取消") { m.confirmFor = nil }.buttonStyle(.bordered).controlSize(.small)
-                Button("确认切换") { m.requestSwitch(a.name) }.buttonStyle(.borderedProminent).controlSize(.small)
-            }
-        } else if !a.hasProfile {
-            if urgent {
-                Button { openInTerminal("login-desktop \(a.name)") } label: { Label("登录桌面版", systemImage: "person.crop.circle.badge.plus").frame(maxWidth: .infinity) }
-                    .buttonStyle(.borderedProminent).controlSize(.small).tint(.orange)
-                    .help("在 Claude 桌面版里登录这个号一次，之后就能一键切换")
-            } else {
-                Button { openInTerminal("login-desktop \(a.name)") } label: { Label("登录桌面版", systemImage: "person.crop.circle.badge.plus").frame(maxWidth: .infinity) }
-                    .buttonStyle(.bordered).controlSize(.small)
-                    .help("在 Claude 桌面版里登录这个号一次，之后就能一键切换")
-            }
-        } else if a.hasProfile {
-            if urgent {
-                Button { m.requestSwitch(a.name) } label: { Label("切换", systemImage: "arrow.left.arrow.right").frame(maxWidth: .infinity) }
-                    .buttonStyle(.borderedProminent).controlSize(.small).tint(.orange)
-            } else {
-                Button { m.requestSwitch(a.name) } label: { Label("切换", systemImage: "arrow.left.arrow.right").frame(maxWidth: .infinity) }
-                    .buttonStyle(.bordered).controlSize(.small)
-            }
-        }
     }
 }
 
@@ -520,16 +630,17 @@ struct Banner: View {
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: 9) {
             Image(systemName: icon).foregroundColor(color).font(.system(size: 13, weight: .semibold))
             Text(text).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             if let t = actionTitle, let act = action {
-                Button(t, action: act).buttonStyle(.bordered).controlSize(.small)
+                Button(t, action: act).buttonStyle(GlassButtonStyle())
             }
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(color.opacity(0.12)))
+        .padding(11)
+        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(color.opacity(0.13)))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(color.opacity(0.28), lineWidth: 0.6))
     }
 }
 
@@ -538,34 +649,691 @@ struct Logo: View {
     let size: CGFloat
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
-                .fill(LinearGradient(colors: [Color(red: 0.85, green: 0.47, blue: 0.34), Color(red: 0.62, green: 0.30, blue: 0.22)],
+            RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+                .fill(LinearGradient(colors: [Color(red: 0.92, green: 0.53, blue: 0.38), Color(red: 0.62, green: 0.30, blue: 0.22)],
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
+            RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6)
             Circle().stroke(Color.white.opacity(0.95), lineWidth: size * 0.075)
                 .frame(width: size * 0.38, height: size * 0.38).offset(x: -size * 0.11)
             Circle().stroke(Color.white.opacity(0.6), lineWidth: size * 0.075)
                 .frame(width: size * 0.38, height: size * 0.38).offset(x: size * 0.11)
         }
         .frame(width: size, height: size)
+        .shadow(color: Color(red: 0.85, green: 0.45, blue: 0.3).opacity(0.35), radius: 6, y: 2)
     }
 }
 
 struct SectionTitle: View {
     let text: String
+    var trailing: String? = nil
     var body: some View {
-        Text(text).font(.system(size: 11, weight: .semibold)).foregroundColor(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        HStack {
+            Text(text).font(.system(size: 11, weight: .semibold)).foregroundColor(.secondary)
+            Spacer()
+            if let t = trailing { Text(t).font(.system(size: 10.5)).foregroundColor(.secondary) }
+        }
     }
 }
 
-struct IconButton: View {
-    let icon: String, help: String, action: () -> Void
+struct Stat: View {
+    let label: String, value: String
+    var sub: String? = nil
     var body: some View {
-        Button(action: action) {
-            Image(systemName: icon).font(.system(size: 13, weight: .medium)).frame(width: 26, height: 26)
-                .background(Circle().fill(Color.primary.opacity(0.06)))
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1)
+            Text(value).font(.system(size: 15, weight: .semibold, design: .rounded)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.7)
+            if let s = sub { Text(s).font(.system(size: 9.5)).foregroundColor(.secondary).lineLimit(1) }
         }
-        .buttonStyle(.plain).help(help)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// 内容不超过 maxHeight 时和内容一样高；超过了就固定高度、可以滚动
+struct CappedScroll<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder let content: () -> Content
+    @State private var h: CGFloat = 0
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: h > maxHeight + 1) {
+            content().background(GeometryReader { g in Color.clear.preference(key: HeightKey.self, value: g.size.height) })
+        }
+        .scrollDisabled(h <= maxHeight + 1)
+        .frame(height: min(max(h, 1), maxHeight))
+        .onPreferenceChange(HeightKey.self) { h = $0 }
+    }
+}
+
+struct HeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// 面板内容区最多多高：屏幕可用高度减去标题、标签栏和提示条的位置
+func contentMaxHeight() -> CGFloat {
+    dumpMode ? 4000 : max(320, (NSScreen.main?.visibleFrame.height ?? 820) - 200)
+}
+
+// MARK: - 标签栏
+
+struct TabItem: Identifiable { let id: String, title: String, icon: String }
+let panelTabs = [TabItem(id: "accounts", title: "账号", icon: "person.2.fill"),
+                 TabItem(id: "usage", title: "用量", icon: "chart.bar.fill"),
+                 TabItem(id: "history", title: "记录", icon: "clock.arrow.circlepath")]
+
+struct TabBar: View {
+    @Binding var selection: String
+    @Namespace private var ns
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(panelTabs) { t in
+                Button { withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { selection = t.id } } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: t.icon).font(.system(size: 10.5, weight: .semibold))
+                        Text(t.title).font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundColor(selection == t.id ? .primary : .secondary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 6)
+                    .background {
+                        if selection == t.id { SelectedPill().matchedGeometryEffect(id: "tab", in: ns) }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Capsule().fill(Color.primary.opacity(0.07)))
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5))
+    }
+}
+
+struct SelectedPill: View {
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            if useGlass { Capsule().fill(Color.white.opacity(0.06)).glassEffect(.regular.interactive(), in: Capsule()) }
+            else { plain }
+        } else { plain }
+    }
+    var plain: some View {
+        Capsule().fill(Color.primary.opacity(0.14))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6))
+            .shadow(color: .black.opacity(0.18), radius: 3, y: 1)
+    }
+}
+
+/// 面板底色上的一点光：颜色跟着当前号的额度走（绿 / 琥珀 / 红）
+struct PanelGlow: View {
+    @ObservedObject var m: Model
+    var body: some View {
+        let c = quotaColors(m.current?.util)[0]
+        ZStack {
+            RadialGradient(colors: [c.opacity(0.16), c.opacity(0)], center: UnitPoint(x: 0.12, y: 0), startRadius: 0, endRadius: 320)
+            LinearGradient(colors: [Color.white.opacity(0.05), Color.white.opacity(0)], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.35))
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - 账号页
+
+/// 第二行小字：按重要程度只显示一条
+func acctDetail(_ a: Acct) -> (String, Color, String)? {
+    if let e = a.eta { return ("按现在的速度约 \(hhmm(e)) 用完", .orange, "speedometer") }
+    if let k = a.pingFailKind, a.util != nil {
+        let why = ["network": "网络", "denied": "请求被拒", "ratelimit": "限流", "login": "要登录"][k] ?? "出错"
+        return ("预热失败（\(why)），" + (a.pingRetryAt.map { "\(hhmm($0)) 再试" } ?? "稍后再试"), .orange, "exclamationmark.triangle")
+    }
+    if a.util == nil, a.staleUtil != nil, let t = a.okAt { return ("显示的是 \(ago(t))前的数据", .secondary, "clock") }
+    return nil
+}
+
+/// 正在用的号：大字剩余额度 + 额度条 + 这个号的 token 用量
+struct HeroCard: View {
+    @ObservedObject var m: Model
+    let a: Acct
+    var used: Double? { a.util ?? a.staleUtil }
+
+    var resetText: String {
+        guard a.util != nil || a.staleUtil != nil else { return "" }
+        return a.running ? "\(hhmm(a.resetsAt)) 刷新" : "满额 · 未开始计时"
+    }
+
+    var body: some View {
+        let cols = quotaColors(used)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text(a.display).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                Pill(text: "使用中", color: cols[0])
+                Spacer(minLength: 4)
+                Text(resetText).font(.system(size: 11)).foregroundColor(.secondary).monospacedDigit()
+            }
+            HStack(alignment: .lastTextBaseline) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("5 小时额度").font(.system(size: 11, weight: .medium)).foregroundColor(.secondary)
+                    if let u = used {
+                        HStack(alignment: .firstTextBaseline, spacing: 1) {
+                            Text(remainingText(u)).font(.system(size: 40, weight: .semibold, design: .rounded)).monospacedDigit()
+                            Text("%").font(.system(size: 18, weight: .semibold, design: .rounded))
+                            Text("剩余").font(.system(size: 11)).foregroundColor(.secondary).padding(.leading, 5)
+                        }
+                    } else {
+                        Text(errorText(a.errorKind)).font(.system(size: 15, weight: .semibold)).foregroundColor(.orange)
+                            .padding(.vertical, 6)
+                    }
+                }
+                Spacer()
+                if let u = used { Text("已用 \(Int(u.rounded()))%").font(.system(size: 11)).foregroundColor(.secondary).monospacedDigit() }
+            }
+            Meter(frac: used.map { max(0, 100 - $0) / 100 } ?? 0, colors: cols, height: 7)
+                .opacity(a.util == nil ? 0.45 : 1)
+            if let w = a.weekly {
+                VStack(spacing: 6) {
+                    HStack {
+                        Text("本周额度").font(.system(size: 11)).foregroundColor(.secondary)
+                        Spacer()
+                        Text("剩余 \(remainingText(w))%" + (a.weeklyResetsAt.map { " · \(weekday($0)) 重置" } ?? ""))
+                            .font(.system(size: 11)).foregroundColor(.secondary).monospacedDigit()
+                    }
+                    Meter(frac: max(0, 100 - w) / 100, colors: quotaColors(w), height: 4, glow: false)
+                }
+            }
+            if let d = acctDetail(a) {
+                Label(d.0, systemImage: d.2).font(.system(size: 11)).foregroundColor(d.1)
+            }
+            if let u = m.usage?.acct(a.name) {
+                Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+                HStack(alignment: .top, spacing: 8) {
+                    Stat(label: "本窗口 tokens", value: fmtTokens(u.window))
+                    Stat(label: "今天", value: fmtTokens(u.today))
+                    Stat(label: "近 7 天", value: fmtTokens(u.d7), sub: u.cost7 > 0 ? "约 \(fmtMoney(u.cost7))" : nil)
+                }
+            }
+            if a.util == nil {
+                HStack {
+                    Spacer()
+                    if a.errorKind == "login" {
+                        Button("重新登录") { openInTerminal("login \(a.name)") }.buttonStyle(GlassButtonStyle(tint: .orange))
+                    } else {
+                        Button { m.refresh(network: true) } label: { Label("重试", systemImage: "arrow.clockwise") }
+                            .buttonStyle(GlassButtonStyle()).disabled(m.refreshing)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .card(18, glow: cols[0])
+    }
+}
+
+/// 其他号：小圆环 + 刷新时间 + 切换按钮
+struct AccountRow: View {
+    @ObservedObject var m: Model
+    let a: Acct
+    var recommended: Bool { (m.recAction == "switch" || m.recAction == "need_login") && m.recTarget == a.name }
+    /// 需要你动手的推荐（快用完、要登录）用橙色强调；「快到期，可以先用」只轻轻提示一下
+    var urgent: Bool { recommended && (m.recUrgent || m.recAction == "need_login") }
+    var used: Double? { a.util ?? a.staleUtil }
+    var warn: Bool { a.util == nil || !a.hasProfile }
+
+    var subtitle: String {
+        var parts: [String] = []
+        if a.util == nil { parts.append(errorText(a.errorKind)) }
+        else if !a.hasProfile { parts.append("还没在桌面版登录") }
+        else { parts.append(a.running ? "\(hhmm(a.resetsAt)) 刷新" : "满额 · 未开始计时") }
+        if let w = a.weekly, w >= 1 { parts.append("本周剩 \(remainingText(w))%") }
+        if let u = m.usage?.acct(a.name), u.d7 > 0 { parts.append("近 7 天 \(fmtTokens(u.d7))") }
+        if !a.prewarm { parts.append("不预热") }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                MiniGauge(used: used).opacity(a.util == nil && a.staleUtil != nil ? 0.45 : 1)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(a.display).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                        if urgent { Pill(text: "推荐", color: .orange) }
+                        else if recommended { Pill(text: "可先用", color: .secondary) }
+                    }
+                    Text(subtitle).font(.system(size: 10.5)).foregroundColor(warn ? .orange : .secondary)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                    if let d = acctDetail(a) {
+                        Text(d.0).font(.system(size: 10.5)).foregroundColor(d.1).lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                }
+                Spacer(minLength: 4)
+                trailing
+            }
+            if m.confirmFor == a.name {
+                HStack(spacing: 8) {
+                    Text("切到 \(a.display)？Claude 会重启一下").font(.system(size: 11)).foregroundColor(.secondary)
+                    Spacer(minLength: 4)
+                    Button("取消") { m.confirmFor = nil }.buttonStyle(GlassButtonStyle())
+                    Button("确认切换") { m.requestSwitch(a.name) }.buttonStyle(GlassButtonStyle(tint: .accentColor))
+                }
+            }
+        }
+        .padding(12)
+        .card(15, glow: urgent ? .orange : nil)
+    }
+
+    @ViewBuilder var trailing: some View {
+        if a.util == nil {
+            if a.errorKind == "login" {          // 只有登录真失效了才让你去重新登录
+                Button("重新登录") { openInTerminal("login \(a.name)") }.buttonStyle(GlassButtonStyle(tint: .orange))
+            } else {                             // 网络、代理、限流：重新登录解决不了，重试就好
+                IconButton(icon: "arrow.clockwise", help: "重试") { m.refresh(network: true) }
+            }
+        } else if m.switchingTo == a.name {
+            ProgressView().controlSize(.small)
+        } else if m.switchingTo != nil || m.confirmFor == a.name {
+            EmptyView()
+        } else if !a.hasProfile {
+            Button { openInTerminal("login-desktop \(a.name)") } label: { Label("登录桌面版", systemImage: "person.crop.circle.badge.plus") }
+                .buttonStyle(GlassButtonStyle(tint: urgent ? .orange : nil))
+                .help("在 Claude 桌面版里登录这个号一次，之后就能一键切换")
+        } else {
+            Button { m.requestSwitch(a.name) } label: { Label("切换", systemImage: "arrow.left.arrow.right") }
+                .buttonStyle(GlassButtonStyle(tint: urgent ? .orange : nil))
+        }
+    }
+}
+
+struct AccountsTab: View {
+    @ObservedObject var m: Model
+    var body: some View {
+        VStack(spacing: 10) {
+            if let c = m.current { HeroCard(m: m, a: c) }
+            ForEach(m.accts.filter { !$0.current }) { a in AccountRow(m: m, a: a) }
+            if !m.events.isEmpty { upcoming }
+        }
+    }
+
+    var upcoming: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            SectionTitle(text: "接下来")
+            VStack(spacing: 0) {
+                ForEach(Array(m.events.enumerated()), id: \.element.id) { i, e in
+                    HStack(spacing: 10) {
+                        Image(systemName: e.icon).font(.system(size: 9, weight: .bold))
+                            .foregroundColor(.white).frame(width: 20, height: 20)
+                            .background(Circle().fill(e.icon == "play.fill" ? Color.accentColor.gradient : Color.green.gradient))
+                        Text(e.text).font(.system(size: 12))
+                        Spacer()
+                        Text(e.time <= Date().timeIntervalSince1970 + 60 ? "现在" : hhmm(e.time))
+                            .font(.system(size: 12, weight: .medium, design: .rounded)).monospacedDigit().foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 8).padding(.horizontal, 12)
+                    if i < m.events.count - 1 { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5).padding(.leading, 42) }
+                }
+            }
+            .card(14)
+        }
+        .padding(.top, 2)
+    }
+}
+
+/// 「周四」：周额度重置是星期几
+func weekday(_ ts: Double) -> String {
+    let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN"); f.dateFormat = "EEE HH:mm"
+    return f.string(from: Date(timeIntervalSince1970: ts))
+}
+
+// MARK: - 用量页
+
+let dayKey: DateFormatter = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f }()
+
+func dayLabel(_ d: Date) -> String {
+    let f = DateFormatter(); f.dateFormat = "M月d日"; return f.string(from: d)
+}
+
+/// 近 30 天每天的花费：一天一根柱子，今天亮一点
+struct CostBars: View {
+    let u: Usage
+    let days = 30
+    var body: some View {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let dates = (0..<days).reversed().compactMap { cal.date(byAdding: .day, value: -$0, to: today) }
+        let vals = dates.map { u.daily[dayKey.string(from: $0)]?.cost ?? 0 }
+        let top = max(vals.max() ?? 0, 0.01)
+        GeometryReader { g in
+            let gap: CGFloat = 3
+            let w = max(2, (g.size.width - gap * CGFloat(days - 1)) / CGFloat(days))
+            HStack(alignment: .bottom, spacing: gap) {
+                ForEach(dates.indices, id: \.self) { i in
+                    let v = vals[i]
+                    let isToday = i == dates.count - 1
+                    Capsule()
+                        .fill(isToday ? AnyShapeStyle(LinearGradient(colors: quotaColors(0), startPoint: .bottom, endPoint: .top))
+                                      : AnyShapeStyle(Color.primary.opacity(v > 0 ? 0.42 : 0.10)))
+                        .frame(width: w, height: v > 0 ? max(3, g.size.height * CGFloat(v / top)) : 2)
+                        .help("\(dayLabel(dates[i]))  \(fmtMoney(v))  ·  \(fmtTokens(u.daily[dayKey.string(from: dates[i])]?.tokens ?? 0)) tokens")
+                }
+            }
+            .frame(width: g.size.width, height: g.size.height, alignment: .bottomLeading)
+        }
+    }
+}
+
+/// Token 活动热力图：一列一周（周一在上），颜色越亮当天用得越多
+struct Heatmap: View {
+    let u: Usage
+    let weeks: Int
+    var body: some View {
+        let cal: Calendar = { var c = Calendar(identifier: .gregorian); c.firstWeekday = 2; return c }()
+        let today = cal.startOfDay(for: Date())
+        let wd = (cal.component(.weekday, from: today) + 5) % 7          // 周一 = 0
+        let start = cal.date(byAdding: .day, value: -(wd + 7 * (weeks - 1)), to: today)!
+        let vals = u.daily.values.map { $0.tokens }.filter { $0 > 0 }.sorted()
+        let q: (Double) -> Double = { p in vals.isEmpty ? 0 : vals[min(vals.count - 1, Int(Double(vals.count) * p))] }
+        let cuts = [q(0.25), q(0.5), q(0.75)]
+        GeometryReader { g in
+            let gap: CGFloat = 3
+            let cell = (g.size.width - gap * CGFloat(weeks - 1)) / CGFloat(weeks)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .top, spacing: gap) {
+                    ForEach(0..<weeks, id: \.self) { w in
+                        VStack(spacing: gap) {
+                            ForEach(0..<7, id: \.self) { d in
+                                let date = cal.date(byAdding: .day, value: w * 7 + d, to: start)!
+                                let v = u.daily[dayKey.string(from: date)]?.tokens ?? 0
+                                RoundedRectangle(cornerRadius: 2.2, style: .continuous)
+                                    .fill(heatColor(v, cuts))
+                                    .frame(width: cell, height: cell)
+                                    .opacity(date > today ? 0 : 1)
+                                    .help(date > today ? "" : "\(dayLabel(date))  \(fmtTokens(v)) tokens")
+                            }
+                        }
+                    }
+                }
+                HStack(spacing: gap) {
+                    ForEach(0..<weeks, id: \.self) { w in
+                        let first = cal.date(byAdding: .day, value: w * 7, to: start)!
+                        let prev = cal.date(byAdding: .day, value: -7, to: first)!
+                        let showMonth = w == 0 || cal.component(.month, from: first) != cal.component(.month, from: prev)
+                        Text(showMonth ? "\(cal.component(.month, from: first))月" : "")
+                            .font(.system(size: 9)).foregroundColor(.secondary)
+                            .fixedSize().frame(width: cell, alignment: .leading)
+                    }
+                }
+            }
+        }
+        .frame(height: heatHeight)
+    }
+
+    var heatHeight: CGFloat { 7 * 9 + 6 * 3 + 5 + 11 }
+
+    func heatColor(_ v: Double, _ cuts: [Double]) -> Color {
+        let g = quotaColors(0)[0]
+        if v <= 0 { return Color.primary.opacity(0.07) }
+        if v <= cuts[0] { return g.opacity(0.28) }
+        if v <= cuts[1] { return g.opacity(0.48) }
+        if v <= cuts[2] { return g.opacity(0.72) }
+        return g
+    }
+}
+
+struct UsageTab: View {
+    @ObservedObject var m: Model
+    var body: some View {
+        if let u = m.usage { content(u) }
+        else if m.usageLoading {
+            VStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("正在统计本机的 Claude Code 会话记录，第一次要几秒钟…").font(.system(size: 12)).foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 40).card(16)
+        } else {
+            VStack(spacing: 10) {
+                Image(systemName: "chart.bar.xaxis").font(.system(size: 26)).foregroundColor(.secondary)
+                Text(m.usageError ?? "还没有用量数据").font(.system(size: 12)).foregroundColor(.secondary)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                Button("重新统计") { m.refreshUsage(force: true) }.buttonStyle(GlassButtonStyle())
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 30).padding(.horizontal, 16).card(16)
+        }
+    }
+
+    func content(_ u: Usage) -> some View {
+        VStack(spacing: 10) {
+            costCard(u)
+            heatCard(u)
+            if !u.accounts.isEmpty { acctCard(u) }
+            if !u.models.isEmpty { modelCard(u) }
+            HStack(spacing: 6) {
+                Text("统计本机 Claude Code 的会话记录 · 花费按 API 价估算 · 更新于 \(hhmm(u.updated))")
+                    .font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+                if m.usageLoading { ProgressView().controlSize(.mini) }
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
+    func costCard(_ u: Usage) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("成本估算").font(.system(size: 11, weight: .medium)).foregroundColor(.secondary)
+                    Text(fmtMoney(u.d30.cost)).font(.system(size: 28, weight: .semibold, design: .rounded)).monospacedDigit()
+                    Text("近 30 天").font(.system(size: 10)).foregroundColor(.secondary)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("今天").font(.system(size: 10.5)).foregroundColor(.secondary)
+                    Text(fmtMoney(u.today.cost)).font(.system(size: 17, weight: .semibold, design: .rounded)).monospacedDigit()
+                    Text("\(fmtTokens(u.today.tokens)) tokens").font(.system(size: 10)).foregroundColor(.secondary)
+                }
+            }
+            CostBars(u: u).frame(height: 54)
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+            HStack(alignment: .top, spacing: 8) {
+                Stat(label: "今天", value: fmtTokens(u.today.tokens))
+                Stat(label: "近 7 天", value: fmtTokens(u.d7.tokens))
+                Stat(label: "近 30 天", value: fmtTokens(u.d30.tokens))
+                Stat(label: "累计 Tokens", value: fmtTokens(u.all.tokens),
+                     sub: u.since.flatMap { dayKey.date(from: $0) }.map { "自 " + dayLabel($0) })
+            }
+        }
+        .padding(14)
+        .card(16)
+    }
+
+    func heatCard(_ u: Usage) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 4) {
+                Text("Token 活动").font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text("少").font(.system(size: 9.5)).foregroundColor(.secondary)
+                ForEach([0.07, 0.28, 0.48, 0.72, 1.0], id: \.self) { o in
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(o < 0.1 ? Color.primary.opacity(o) : quotaColors(0)[0].opacity(o)).frame(width: 8, height: 8)
+                }
+                Text("多").font(.system(size: 9.5)).foregroundColor(.secondary)
+            }
+            Heatmap(u: u, weeks: 26)
+        }
+        .padding(14)
+        .card(16)
+    }
+
+    func acctCard(_ u: Usage) -> some View {
+        let top = max(u.accounts.map { $0.d7 }.max() ?? 0, 1)
+        return VStack(alignment: .leading, spacing: 10) {
+            SectionTitle(text: "各号近 7 天", trailing: "按换号记录算")
+            ForEach(u.accounts) { a in
+                let cur = m.current?.name == a.name
+                VStack(spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(a.label).font(.system(size: 12, weight: cur ? .semibold : .regular)).lineLimit(1)
+                        if cur { Circle().fill(quotaColors(m.current?.util)[0]).frame(width: 5, height: 5) }
+                        Spacer()
+                        Text(fmtTokens(a.d7)).font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit()
+                        Text(fmtMoney(a.cost7)).font(.system(size: 10.5)).foregroundColor(.secondary).monospacedDigit()
+                            .frame(minWidth: 54, alignment: .trailing)
+                    }
+                    Meter(frac: a.d7 / top, colors: a.name.isEmpty ? [Color.gray.opacity(0.6), Color.gray.opacity(0.4)]
+                                                                     : [Color.primary.opacity(0.55), Color.primary.opacity(0.35)],
+                          height: 4, glow: false)
+                }
+            }
+        }
+        .padding(14)
+        .card(16)
+    }
+
+    func modelCard(_ u: Usage) -> some View {
+        let parts = u.parts30.count == 4 ? u.parts30 : [0, 0, 0, 0]
+        let sum = max(parts.reduce(0, +), 1)
+        let names = ["输入", "输出", "缓存写入", "缓存读"]
+        let colors: [Color] = [Color(red: 0.36, green: 0.62, blue: 1.0), Color(red: 0.75, green: 0.48, blue: 1.0),
+                               Color(red: 1.0, green: 0.62, blue: 0.30), Color(red: 0.24, green: 0.84, blue: 0.62)]
+        return VStack(alignment: .leading, spacing: 10) {
+            SectionTitle(text: "模型 · 近 30 天")
+            ForEach(u.models) { md in
+                HStack {
+                    Text(modelName(md.model)).font(.system(size: 12))
+                    Spacer()
+                    Text(fmtTokens(md.tokens)).font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit()
+                    Text(fmtMoney(md.cost)).font(.system(size: 10.5)).foregroundColor(.secondary).monospacedDigit()
+                        .frame(minWidth: 54, alignment: .trailing)
+                }
+            }
+            GeometryReader { g in
+                HStack(spacing: 1.5) {
+                    ForEach(0..<4, id: \.self) { i in
+                        if parts[i] > 0 {
+                            Rectangle().fill(colors[i]).frame(width: max(2, (g.size.width - 4.5) * CGFloat(parts[i] / sum)))
+                        }
+                    }
+                }
+                .clipShape(Capsule())
+            }
+            .frame(height: 6)
+            HStack(spacing: 10) {
+                ForEach(0..<4, id: \.self) { i in
+                    HStack(spacing: 4) {
+                        Circle().fill(colors[i]).frame(width: 6, height: 6)
+                        Text("\(names[i]) \(pct(parts[i] / sum))").font(.system(size: 9.5)).foregroundColor(.secondary).lineLimit(1)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .card(16)
+    }
+
+    func pct(_ f: Double) -> String { f >= 0.995 ? "100%" : (f < 0.01 && f > 0 ? "<1%" : "\(Int((f * 100).rounded()))%") }
+}
+
+// MARK: - 记录页
+
+struct HistoryTab: View {
+    @ObservedObject var m: Model
+    @State private var filter = "all"
+
+    struct Day: Identifiable { let id: String; let title: String; var items: [HistItem] }
+    static let filters: [(String, String)] = [("all", "全部"), ("switch", "换号"), ("ping", "预热"), ("resume", "续上")]
+
+    var shown: [HistItem] { filter == "all" ? m.history : m.history.filter { $0.kind == filter } }
+
+    var days: [Day] {
+        let cal = Calendar.current
+        var out: [Day] = []
+        for e in shown {
+            let d = Date(timeIntervalSince1970: e.t)
+            let key = dayKey.string(from: d)
+            let title = cal.isDateInToday(d) ? "今天" : (cal.isDateInYesterday(d) ? "昨天" : dayLabel(d))
+            if out.last?.id == key { out[out.count - 1].items.append(e) } else { out.append(Day(id: key, title: title, items: [e])) }
+        }
+        return out
+    }
+
+    var body: some View {
+        if m.history.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "clock.arrow.circlepath").font(.system(size: 26)).foregroundColor(.secondary)
+                Text(m.usageLoading ? "正在读取记录…" : "还没有记录。换号、预热、续上任务以后会出现在这里。")
+                    .font(.system(size: 12)).foregroundColor(.secondary).multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 34).padding(.horizontal, 16).card(16)
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
+                filterBar
+                if shown.isEmpty {
+                    Text("这段时间没有这类记录").font(.system(size: 12)).foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity).padding(.vertical, 24).card(14)
+                }
+                ForEach(days) { d in
+                    VStack(alignment: .leading, spacing: 7) {
+                        SectionTitle(text: d.title, trailing: summary(d.items))
+                        VStack(spacing: 0) {
+                            ForEach(Array(d.items.enumerated()), id: \.element.id) { i, e in
+                                row(e)
+                                if i < d.items.count - 1 { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5).padding(.leading, 46) }
+                            }
+                        }
+                        .card(14)
+                    }
+                }
+            }
+        }
+    }
+
+    var filterBar: some View {
+        HStack(spacing: 6) {
+            ForEach(Self.filters, id: \.0) { f in
+                let n = f.0 == "all" ? m.history.count : m.history.filter { $0.kind == f.0 }.count
+                Button { withAnimation(.easeInOut(duration: 0.15)) { filter = f.0 } } label: {
+                    HStack(spacing: 4) {
+                        Text(f.1).font(.system(size: 11.5, weight: .semibold))
+                        Text("\(n)").font(.system(size: 10, weight: .medium, design: .rounded)).monospacedDigit().foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 4.5)
+                    .foregroundColor(filter == f.0 ? .primary : .secondary)
+                    .background(Capsule().fill(Color.primary.opacity(filter == f.0 ? 0.14 : 0.05)))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(filter == f.0 ? 0.16 : 0.05), lineWidth: 0.6))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+    }
+
+    func summary(_ items: [HistItem]) -> String {
+        let sw = items.filter { $0.kind == "switch" }.count
+        let pg = items.filter { $0.kind == "ping" && $0.ok }.count
+        return [sw > 0 ? "换号 \(sw) 次" : nil, pg > 0 ? "预热 \(pg) 次" : nil].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    func style(_ e: HistItem) -> (String, Color) {
+        switch (e.kind, e.ok) {
+        case ("switch", _): return ("arrow.left.arrow.right", Color(red: 0.36, green: 0.58, blue: 1.0))
+        case ("ping", true): return ("play.fill", Color(red: 0.19, green: 0.78, blue: 0.42))
+        case ("resume", true): return ("arrow.uturn.forward", Color(red: 0.70, green: 0.46, blue: 1.0))
+        default: return ("exclamationmark", .orange)
+        }
+    }
+
+    func row(_ e: HistItem) -> some View {
+        let s = style(e)
+        let f = DateFormatter(); f.dateFormat = "HH:mm"
+        return HStack(spacing: 10) {
+            Image(systemName: s.0).font(.system(size: 9.5, weight: .bold)).foregroundColor(.white)
+                .frame(width: 24, height: 24).background(Circle().fill(s.1.gradient))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(e.text).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                if !e.detail.isEmpty { Text(e.detail).font(.system(size: 10.5)).foregroundColor(.secondary).lineLimit(1).minimumScaleFactor(0.85) }
+            }
+            Spacer(minLength: 6)
+            Text(f.string(from: Date(timeIntervalSince1970: e.t))).font(.system(size: 11, design: .rounded)).monospacedDigit().foregroundColor(.secondary)
+        }
+        .padding(.vertical, 8).padding(.horizontal, 11)
     }
 }
 
@@ -576,45 +1344,43 @@ struct MainView: View {
     var modeName: String { ["off": "只显示", "notify": "快用完提醒", "idle": "自动换号"][m.mode] ?? "快用完提醒" }
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             header
             if !m.configured && m.loaded { welcome }
             else {
-                cards
+                TabBar(selection: $m.tab)
                 status
-                if !m.events.isEmpty { upcoming }
+                CappedScroll(maxHeight: contentMaxHeight()) { tabContent }
             }
         }
         .padding(16)
         .frame(width: panelWidth)
+        .onChange(of: m.tab) { t in if t != "accounts" { m.refreshUsage() } }
     }
 
-    /// 每行两张卡片；超过 4 个号（两行）就放进可以滚动的区域，免得面板比屏幕还高，
-    /// 这时正在用的号排在最前面，不会被藏在下面（4 个号以内保持原来的顺序，换号时卡片不跳动）
-    @ViewBuilder var cards: some View {
-        let list = m.accts.count > 4 ? m.accts.filter { $0.current } + m.accts.filter { !$0.current } : m.accts
-        let grid = LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-            ForEach(list) { a in AccountCard(m: m, a: a) }
-        }
-        if m.accts.count > 4 {
-            ScrollView(.vertical, showsIndicators: true) { grid }.frame(height: cardsScrollHeight)
-        } else {
-            grid
+    @ViewBuilder var tabContent: some View {
+        switch m.tab {
+        case "usage": UsageTab(m: m)
+        case "history": HistoryTab(m: m)
+        default: AccountsTab(m: m)
         }
     }
 
     var header: some View {
         HStack(spacing: 10) {
-            Logo(size: 28)
+            Logo(size: 30)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Cduo").font(.system(size: 14, weight: .bold))
+                Text("Cduo").font(.system(size: 15, weight: .bold))
                 Text(m.configured ? "\(modeName) · \(m.allText)错峰使用" : "多个 Claude 号，额度不浪费")
-                    .font(.system(size: 11)).foregroundColor(.secondary)
+                    .font(.system(size: 11)).foregroundColor(.secondary).lineLimit(1)
             }
             Spacer()
-            IconButton(icon: "arrow.clockwise", help: "刷新额度") { m.refresh(network: true) }
-                .rotationEffect(.degrees(m.refreshing ? 180 : 0))
-                .animation(.easeInOut(duration: 0.5), value: m.refreshing)
+            IconButton(icon: "arrow.clockwise", help: m.tab == "accounts" ? "刷新额度" : "刷新额度和用量") {
+                m.refresh(network: true)
+                if m.tab != "accounts" { m.refreshUsage(force: true) }
+            }
+            .rotationEffect(.degrees(m.refreshing ? 180 : 0))
+            .animation(.easeInOut(duration: 0.5), value: m.refreshing)
             IconButton(icon: "gearshape", help: "设置") { withAnimation(.easeInOut(duration: 0.18)) { m.showSettings = true } }
         }
     }
@@ -652,34 +1418,11 @@ struct MainView: View {
                    text: "「自动续上」需要「辅助功能」授权（升级后系统会作废旧授权）。没有授权时，被额度打断的任务只能手动续上。",
                    color: .gray, actionTitle: "去授权",
                    action: { requestAccessibility(); DispatchQueue.main.asyncAfter(deadline: .now() + 2) { m.axTrusted = AXIsProcessTrusted() } })
-        } else if m.recAction == "switch" {
-            // 「另一个号快到期，可以先用它」：只是提示，不抢眼
+        } else if m.recAction == "switch" && m.tab == "accounts" {
+            // 「另一个号快到期，可以先用它」：只是提示，不抢眼，也只在账号页显示
             Banner(icon: "lightbulb", text: "可以先用 \(m.display(m.recTarget))：\(m.recReason)", color: .gray)
-        } else if !m.prewarm {
+        } else if !m.prewarm && m.tab == "accounts" {
             Banner(icon: "pause.circle", text: "自动提前计时已关闭，\(m.allText)的刷新时间不会自动错开", color: .gray)
-        }
-    }
-
-    var upcoming: some View {
-        VStack(spacing: 8) {
-            SectionTitle(text: "接下来")
-            VStack(spacing: 0) {
-                ForEach(Array(m.events.enumerated()), id: \.element.id) { i, e in
-                    HStack(spacing: 10) {
-                        Text(e.time <= Date().timeIntervalSince1970 + 60 ? "现在" : hhmm(e.time))
-                            .font(.system(size: 12, weight: .medium, design: .rounded)).monospacedDigit()
-                            .frame(width: 64, alignment: .leading)
-                        Image(systemName: e.icon).font(.system(size: 9, weight: .bold))
-                            .foregroundColor(.white).frame(width: 18, height: 18)
-                            .background(Circle().fill(e.icon == "play.fill" ? Color.accentColor : Color.green))
-                        Text(e.text).font(.system(size: 12))
-                        Spacer()
-                    }
-                    .padding(.vertical, 7).padding(.horizontal, 10)
-                    if i < m.events.count - 1 { Divider().padding(.leading, 10) }
-                }
-            }
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.035)))
         }
     }
 
@@ -715,17 +1458,17 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button { withAnimation(.easeInOut(duration: 0.18)) { m.showSettings = false } } label: {
-                    Label("返回", systemImage: "chevron.left").font(.system(size: 12, weight: .medium))
-                }.buttonStyle(.plain).foregroundColor(.accentColor)
-                Spacer()
+            ZStack {
                 Text("设置").font(.system(size: 14, weight: .bold))
-                Spacer()
-                Text("返回").font(.system(size: 12)).hidden()
+                HStack {
+                    Button { withAnimation(.easeInOut(duration: 0.18)) { m.showSettings = false } } label: {
+                        Label("返回", systemImage: "chevron.left")
+                    }.buttonStyle(GlassButtonStyle())
+                    Spacer()
+                }
             }
             .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 10)
-            Divider()
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
             ScrollView {
                 VStack(spacing: 16) {
                     group("切换") {
@@ -769,7 +1512,7 @@ struct SettingsView: View {
                                 Text("需要「辅助功能」权限才能替你按发送").font(.system(size: 11)).foregroundColor(.secondary)
                                 Spacer(minLength: 4)
                                 Button("去授权") { requestAccessibility(); DispatchQueue.main.asyncAfter(deadline: .now() + 2) { m.axTrusted = AXIsProcessTrusted() } }
-                                    .buttonStyle(.bordered).controlSize(.small)
+                                    .buttonStyle(GlassButtonStyle())
                             }
                         }
                         row("切换前先确认") { toggle({ m.confirm }, { m.confirm = $0; m.set("confirm_switch", $0 ? "on" : "off") }) }
@@ -825,12 +1568,12 @@ struct SettingsView: View {
                                         .font(.system(size: 11)).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                                     HStack {
                                         Spacer()
-                                        Button("取消") { removing = nil }.buttonStyle(.bordered).controlSize(.small)
+                                        Button("取消") { removing = nil }.buttonStyle(GlassButtonStyle())
                                         Button("移除") {
                                             runCduo(["remove", a.name] + (purge ? ["--purge"] : [])) { _, _ in
                                                 removing = nil; m.refresh(network: false)
                                             }
-                                        }.buttonStyle(.borderedProminent).controlSize(.small).tint(.red)
+                                        }.buttonStyle(GlassButtonStyle(tint: .red))
                                     }
                                 }
                                 .padding(10)
@@ -842,6 +1585,13 @@ struct SettingsView: View {
                             .help("在「终端」里登录一个新号，加进来一起错峰")
                         Text("改完名字按回车保存；▶︎ 让这个号立刻开始计时；⋯ 里可以暂停预热、重新登录、移除。")
                             .font(.system(size: 11)).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    group("外观") {
+                        row("面板颜色", note: "深色是液态玻璃的深色版；跟随系统时随 macOS 的浅色、深色切换") {
+                            Picker("", selection: binding({ m.theme }, { m.theme = $0 })) {
+                                Text("深色").tag("dark"); Text("跟随系统").tag("system")
+                            }.pickerStyle(.segmented).labelsHidden().frame(width: 150)
+                        }
                     }
                     group("通用") {
                         row("开机自动启动") {
@@ -858,12 +1608,12 @@ struct SettingsView: View {
                         Text("Cduo \(m.version)").font(.system(size: 11)).foregroundColor(.secondary)
                         Spacer()
                         Button("退出 Cduo") { try? FileManager.default.removeItem(atPath: cduoDir + "/.menubar_alive"); exit(0) }
-                            .buttonStyle(.bordered).controlSize(.small)
+                            .buttonStyle(GlassButtonStyle())
                     }
                 }
                 .padding(16)
             }
-            .frame(maxHeight: dumpMode ? .infinity : 520)
+            .frame(maxHeight: dumpMode ? .infinity : min(560, contentMaxHeight() + 60))
         }
         .frame(width: panelWidth)
     }
@@ -873,7 +1623,7 @@ struct SettingsView: View {
             SectionTitle(text: title)
             VStack(spacing: 10) { content() }
                 .padding(12)
-                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.04)))
+                .card(14)
         }
     }
 
@@ -905,7 +1655,8 @@ struct SettingsView: View {
                 Text(title).font(.system(size: 10))
             }
             .frame(maxWidth: .infinity).padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.05)))
+            .contentShape(Rectangle())
+            .card(11)
         }.buttonStyle(.plain)
     }
 }
@@ -917,6 +1668,7 @@ struct RootView: View {
             if m.showSettings { SettingsView(m: m).transition(.move(edge: .trailing).combined(with: .opacity)) }
             else { MainView(m: m).transition(.move(edge: .leading).combined(with: .opacity)) }
         }
+        .background(PanelGlow(m: m))
     }
 }
 
@@ -995,19 +1747,24 @@ func renderPNG<V: View>(_ view: V, _ path: String, dark: Bool) {
     let ap = NSAppearance(named: dark ? .darkAqua : .aqua)!
     // 和真实面板一样：NSHostingController 放进固定宽度、真正显示出来的面板（摆在屏幕外，看不见）。
     // 只用 NSHostingView 量「自然大小」时，分段控件之类的排版和真实面板不一样，内容超宽也看不出来
+    // 底色近似真实面板：深色是压暗的玻璃，浅色是浅灰（离屏渲染画不出玻璃本身）
+    let base = dark ? Color(red: 0.075, green: 0.078, blue: 0.095) : Color(white: 0.93)
     let hc = NSHostingController(rootView: AnyView(view
-        .background(dark ? Color(white: 0.16) : Color(white: 0.96))
+        .background(base)
         .environment(\.colorScheme, dark ? .dark : .light)))
     let win = NSPanel(contentRect: NSRect(x: -30000, y: -30000, width: panelWidth, height: 600),
                       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     win.appearance = ap
-    win.backgroundColor = dark ? NSColor(white: 0.17, alpha: 1) : NSColor(white: 0.95, alpha: 1)
+    win.backgroundColor = dark ? NSColor(red: 0.075, green: 0.078, blue: 0.095, alpha: 1) : NSColor(white: 0.93, alpha: 1)
     win.contentView = hc.view
-    win.setFrame(NSRect(x: -30000, y: -30000, width: panelWidth, height: max(hc.view.fittingSize.height, 100)), display: false)
-    win.orderFrontRegardless()
     let host = hc.view
-    host.layoutSubtreeIfNeeded()
-    RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+    // 量两遍：可滚动区域要先排一次版、量出内容多高，第二遍才是最终高度
+    for _ in 0..<2 {
+        win.setFrame(NSRect(x: -30000, y: -30000, width: panelWidth, height: max(hc.view.fittingSize.height, 100)), display: false)
+        win.orderFrontRegardless()
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+    }
     defer { win.orderOut(nil) }
     reportOverflow(host, name: (path as NSString).lastPathComponent)
     guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
@@ -1026,7 +1783,7 @@ func renderPNG<V: View>(_ view: V, _ path: String, dark: Bool) {
 // MARK: - 弹出面板：菜单栏下方留出间距的浮动窗口（不带箭头，类似控制中心）
 
 let panelGap: CGFloat = 10        // 面板顶部离菜单栏的距离
-let panelRadius: CGFloat = 14
+let panelRadius: CGFloat = 22
 
 final class FloatingPanel: NSPanel {
     init() {
@@ -1050,35 +1807,64 @@ final class PanelController: NSObject, NSWindowDelegate {
     var monitors: [Any] = []
     var sizeObs: NSKeyValueObservation?
     var isShown: Bool { panel.isVisible }
+    var glass: NSView?                    // macOS 26 起的液态玻璃底（NSGlassEffectView）
+    var effect: NSVisualEffectView?       // 更早的系统用毛玻璃
+    var theme = ""
 
     init(model: Model) {
         hosting = NSHostingController(rootView: RootView(m: model))
         super.init()
         if #available(macOS 13.0, *) { hosting.sizingOptions = [.preferredContentSize] }
-        let bg = NSVisualEffectView()
-        bg.material = .popover
-        bg.blendingMode = .behindWindow
-        bg.state = .active
-        bg.wantsLayer = true
-        bg.layer?.cornerRadius = panelRadius
-        bg.layer?.cornerCurve = .continuous
-        bg.layer?.masksToBounds = true
-        bg.layer?.borderWidth = 0.5
-        bg.layer?.borderColor = NSColor.separatorColor.cgColor
-        hosting.view.translatesAutoresizingMaskIntoConstraints = false
-        bg.addSubview(hosting.view)
+        let host = hosting.view
+        host.translatesAutoresizingMaskIntoConstraints = false
+        let container: NSView
+        if #available(macOS 26.0, *) {
+            let g = NSGlassEffectView()
+            g.cornerRadius = panelRadius
+            g.style = .regular
+            g.contentView = host
+            glass = g
+            container = g
+        } else {
+            let bg = NSVisualEffectView()
+            bg.material = .popover
+            bg.blendingMode = .behindWindow
+            bg.state = .active
+            bg.wantsLayer = true
+            bg.layer?.cornerRadius = panelRadius
+            bg.layer?.cornerCurve = .continuous
+            bg.layer?.masksToBounds = true
+            bg.layer?.borderWidth = 0.5
+            bg.layer?.borderColor = NSColor.separatorColor.cgColor
+            bg.addSubview(host)
+            effect = bg
+            container = bg
+        }
         NSLayoutConstraint.activate([
-            hosting.view.leadingAnchor.constraint(equalTo: bg.leadingAnchor),
-            hosting.view.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
-            hosting.view.topAnchor.constraint(equalTo: bg.topAnchor),
-            hosting.view.bottomAnchor.constraint(equalTo: bg.bottomAnchor),
+            host.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            host.topAnchor.constraint(equalTo: container.topAnchor),
+            host.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
-        panel.contentView = bg
+        panel.contentView = container
         panel.delegate = self
+        applyTheme(model.theme)
         // 主页 ↔ 设置页高度不同：内容变了就跟着改大小，顶部位置不动
         sizeObs = hosting.observe(\.preferredContentSize, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async { if self?.isShown == true { self?.layout(animate: true) } }
         }
+    }
+
+    /// dark：始终深色，玻璃压暗一些（像 QuotaView 那种深色面板）；system：跟随系统
+    func applyTheme(_ t: String) {
+        guard t != theme else { return }
+        theme = t
+        let dark = t != "system"
+        panel.appearance = dark ? NSAppearance(named: .darkAqua) : nil
+        if #available(macOS 26.0, *), let g = glass as? NSGlassEffectView {
+            g.tintColor = dark ? NSColor(red: 0.03, green: 0.03, blue: 0.05, alpha: 0.55) : nil
+        }
+        effect?.material = dark ? .hudWindow : .popover
     }
 
     func contentSize() -> NSSize {
@@ -1169,10 +1955,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             self?.togglePopover()
         }
         model.onSwitchError = { [weak self] msg in self?.post(title: "切换没有完成", body: msg, kind: "info", target: nil) }
-        bag = model.objectWillChange.sink { [weak self] _ in DispatchQueue.main.async { self?.updateButton() } }
+        bag = model.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.updateButton()
+                self.panel.applyTheme(self.model.theme)
+            }
+        }
         setupNotifications()
         heartbeat()
         model.refresh(network: true)
+        model.refreshUsage(force: true)
         // 刚唤醒时网络和代理要过一会儿才恢复：30 秒后跑一轮（查额度、该预热的预热），别等后台的 5 分钟
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
@@ -1182,6 +1975,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.heartbeat(); self.ticks += 1
+            if self.ticks % 10 == 0 { self.model.refreshUsage(force: true) }   // 用量每 5 分钟增量统计一次
             // 快用完 / 等刷新 / 有任务被打断时每分钟真查一次额度，平时交给后台每 5 分钟
             let due = self.model.waitUntil.map { $0 > 0 && $0 <= Date().timeIntervalSince1970 } ?? false
             if (self.model.hot && self.ticks % 2 == 0) || due {
@@ -1199,6 +1993,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         if panel.isShown { panel.close(); return }
         model.showSettings = false; model.confirmFor = nil
         model.refresh(network: false)
+        model.refreshUsage()
         panel.show(from: item.button!)
     }
 
@@ -1411,13 +2206,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     // 自检：把面板渲染成 PNG
     func dumpPreviews() {
         model.refreshSync()
+        let usageOK = model.applyUsage(runCduoSync(["usage", "--json"]).0)
         print("accounts:", model.accts.map { "\($0.display) \($0.util.map { String(format: "%.0f", $0) } ?? "?")%" })
         print("events:", model.events.map { "\(hhmm($0.time)) \($0.text)" })
+        print("usage:", usageOK ? "30d \(fmtTokens(model.usage?.d30.tokens ?? 0)) \(fmtMoney(model.usage?.d30.cost ?? 0)), \(model.history.count) records" : "none")
+        let page = { (m: Model) in MainView(m: m).background(PanelGlow(m: m)) }
+        // 真实面板的容器（macOS 26 起是液态玻璃）：内容要铺满容器、尺寸跟着内容走
+        let pc = PanelController(model: model)
+        pc.panel.setFrame(NSRect(x: -30000, y: -30000, width: panelWidth, height: 700), display: false)
+        pc.panel.orderFrontRegardless()
+        pc.panel.contentView?.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        if let c = pc.panel.contentView {
+            print("panel container:", type(of: c), "content:", pc.hosting.view.frame.size, "preferred:", pc.hosting.preferredContentSize)
+        }
+        pc.panel.orderOut(nil)
         if let dir = previewDir {
             dumpStatusIcon(model.accts, "\(dir)/statusicon.png")
             for dark in [false, true] {
                 let s = dark ? "dark" : "light"
-                renderPNG(MainView(m: model), "\(dir)/main-\(s).png", dark: dark)
+                model.tab = "accounts"
+                renderPNG(page(model), "\(dir)/main-\(s).png", dark: dark)
+                model.tab = "usage"
+                renderPNG(page(model), "\(dir)/usage-\(s).png", dark: dark)
+                model.tab = "history"
+                renderPNG(page(model), "\(dir)/history-\(s).png", dark: dark)
+                model.tab = "accounts"
                 renderPNG(SettingsView(m: model), "\(dir)/settings-\(s).png", dark: dark)
                 if let r = model.accts.first(where: { !$0.current }) {      // 「移除」确认打开的样子
                     renderPNG(SettingsView(m: model, removing: r.name, purge: true), "\(dir)/settings-remove-\(s).png", dark: dark)
@@ -1425,18 +2239,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 let sw = Model(); sw.apply(runCduoSync(["status", "--json", "--cached"]).0)
                 sw.recAction = "switch"; sw.recTarget = sw.accts.first(where: { !$0.current })?.name; sw.recReason = "当前号已用 96%"
                 if let i = sw.accts.firstIndex(where: { $0.current }) { sw.accts[i].util = 96; sw.accts[i].running = true }
-                renderPNG(MainView(m: sw), "\(dir)/suggest-\(s).png", dark: dark)
+                sw.usage = model.usage
+                renderPNG(page(sw), "\(dir)/suggest-\(s).png", dark: dark)
                 let nl = Model(); nl.apply(runCduoSync(["status", "--json", "--cached"]).0)
                 if let c = nl.accts.firstIndex(where: { $0.current }), let o = nl.accts.firstIndex(where: { !$0.current }) {
                     nl.accts[c].util = 99; nl.accts[o].util = 21; nl.accts[o].hasProfile = false
                     nl.recAction = "need_login"; nl.recTarget = nl.accts[o].name
                     nl.recReason = "\(nl.accts[o].display) 还有额度，但还没在桌面版登录过。点它卡片上的「登录桌面版」，登录一次以后就能一键切换"
                 }
-                renderPNG(MainView(m: nl), "\(dir)/needlogin-\(s).png", dark: dark)
+                renderPNG(page(nl), "\(dir)/needlogin-\(s).png", dark: dark)
                 let wt = Model(); wt.apply(runCduoSync(["status", "--json", "--cached"]).0)
                 wt.mode = "idle"; wt.recAction = "wait"; wt.waitUntil = Date().timeIntervalSince1970 + 3000; wt.waitCount = 1
                 for i in wt.accts.indices { wt.accts[i].util = 100; wt.accts[i].running = true }
-                renderPNG(MainView(m: wt), "\(dir)/wait-\(s).png", dark: dark)
+                renderPNG(page(wt), "\(dir)/wait-\(s).png", dark: dark)
             }
             print("previews written")
         }
