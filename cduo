@@ -2993,10 +2993,13 @@ def usage_summary(cfg: dict, c: dict, st: dict | None = None) -> dict:
             "accounts": accts}
 
 
-def history_view(cfg: dict, limit: int = 80) -> list:
-    """给人看的记录，最新的在前。"""
+def history_view(cfg: dict, limit: int = 80, days: int | None = None) -> list:
+    """给人看的记录，最新的在前。days：只要最近这么多天的。"""
     out = []
+    since = now() - days * 86400 if days else 0
     for e in reversed(load_history()):
+        if e.get("t", 0) < since:
+            break
         k, ok, detail = e.get("k"), True, ""
         if k == "switch":
             text = f"{lbl(cfg, e.get('from'))} → {lbl(cfg, e.get('to'))}"
@@ -3021,7 +3024,10 @@ def history_view(cfg: dict, limit: int = 80) -> list:
                       "misdelivered": "可能发到了别的会话，已提醒你检查"}.get(st_, "没有续上")
         else:
             continue
-        out.append({"t": e["t"], "kind": k, "text": text, "detail": detail, "ok": ok})
+        item = {"t": e["t"], "kind": k, "text": text, "detail": detail, "ok": ok}
+        if k == "ping":
+            item["name"] = lbl(cfg, e.get("name"))
+        out.append(item)
         if len(out) >= limit:
             break
     return out
@@ -3036,7 +3042,7 @@ def _ljust(text, width):
 def cmd_usage(args, cfg):
     s = usage_summary(cfg, scan_usage(cfg))
     if args.json:
-        print(json.dumps({"usage": s, "history": history_view(cfg)}, ensure_ascii=False))
+        print(json.dumps({"usage": s, "history": history_view(cfg, limit=600, days=31)}, ensure_ascii=False))
         return
     print(f"{C['b']}token 用量{C['r']}（本机 Claude Code 会话记录，花费按 API 价估算）")
     for k, name in (("today", "今天"), ("d7", "近 7 天"), ("d30", "近 30 天"), ("all", "累计")):

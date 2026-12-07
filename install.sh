@@ -52,8 +52,9 @@ if [ "$REBUILD" = 1 ]; then
   ditto "$BUILD/Cduo.app" "$APP"
   echo "✓ 已安装 ${APP}（$("$CORE_DIR/cduo" --version)）"
   if [ "$HAD_APP" = 1 ] && [ -z "${CDUO_SIGN_IDENTITY:-}" ] && ! grep -q . "$HOME/.cduo/sign-identity" 2>/dev/null; then
-    echo "  菜单栏程序这次有更新。如果在用「自动续上」，请到 系统设置 → 隐私与安全性 → 辅助功能"
-    echo "  里把 Cduo 关掉再打开一次。（以后都不想重新授权，见 README「升级后不用重新授权」）"
+    echo "  菜单栏程序这次有更新，旧的辅助功能授权已经失效（只关掉再打开不管用）。如果在用「自动续上」："
+    echo "  到 系统设置 → 隐私与安全性 → 辅助功能，选中 Cduo 点「−」删掉，再点面板里的「去授权」加回来并打开。"
+    echo "  以后都不想重新授权，见 README「升级后不用重新授权」"
   fi
 else
   echo "✓ 菜单栏程序没有变化，保留现有的 ${APP}（辅助功能授权不受影响）"

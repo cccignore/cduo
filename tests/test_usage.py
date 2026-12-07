@@ -85,7 +85,9 @@ ok(any(v["text"] == "B → A" and v["detail"] == "额度用完，自动换号" f
 # ───── 3. 记一条 ─────
 m.record("ping", name="b", ok=True, why="手动")
 ok(m.history_view(cfg, 1)[0] == {"t": m.history_view(cfg, 1)[0]["t"], "kind": "ping", "text": "B 开始计时",
-                                  "detail": "手动预热", "ok": True}, "record() appends an event that shows up first")
+                                  "detail": "手动预热", "ok": True, "name": "B"}, "record() appends an event that shows up first")
+ok(m.history_view(cfg, days=1)[-1]["t"] >= m.now() - 86400 and len(m.history_view(cfg, days=1)) < len(m.history_view(cfg)),
+   "days= keeps only recent records")
 m.do_ping(cfg, cfg["accounts"][0], "现在让 a 开始计时")
 ok(m.load_history()[-1].get("name") == "a", "pings are recorded")
 

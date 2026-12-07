@@ -225,6 +225,7 @@ struct HistItem: Identifiable {
     let t: Double
     let kind: String, text: String, detail: String
     let ok: Bool
+    var name = ""
 }
 
 /// 12.6M、3.6B
@@ -307,6 +308,10 @@ final class Model: ObservableObject {
     /// 面板外观：dark 始终深色玻璃，system 跟随系统
     @Published var theme: String = UserDefaults.standard.string(forKey: "panelTheme") ?? "dark" {
         didSet { if !dumpMode { UserDefaults.standard.set(theme, forKey: "panelTheme") } }
+    }
+    /// 玻璃：clear 透明（几乎不模糊，背后的桌面看得清），frosted 磨砂，solid 实一些（字最清楚）
+    @Published var glass: String = UserDefaults.standard.string(forKey: "panelGlass") ?? "clear" {
+        didSet { if !dumpMode { UserDefaults.standard.set(glass, forKey: "panelGlass") } }
     }
     var onSwitchError: ((String) -> Void)?
 
@@ -455,7 +460,7 @@ final class Model: ObservableObject {
         usage = Usage(u)
         history = (j["history"] as? [[String: Any]] ?? []).map {
             HistItem(t: num($0["t"]), kind: $0["kind"] as? String ?? "", text: $0["text"] as? String ?? "",
-                     detail: $0["detail"] as? String ?? "", ok: $0["ok"] as? Bool ?? true)
+                     detail: $0["detail"] as? String ?? "", ok: $0["ok"] as? Bool ?? true, name: $0["name"] as? String ?? "")
         }
         usageError = nil
         usageAt = Date().timeIntervalSince1970
@@ -496,9 +501,12 @@ final class Model: ObservableObject {
 
 // MARK: - 视觉组件
 
-/// macOS 26 起用系统的液态玻璃；更早的系统、以及自检截图（离屏渲染画不出玻璃）用半透明底代替
+/// macOS 26 起用系统的液态玻璃；更早的系统、以及自检截图（离屏渲染画不出玻璃）用半透明底代替。
+/// 液态玻璃的接口只在 macOS 26 的开发工具（Swift 6.2 起）里有：用旧 Xcode 编译时这部分整个跳过，照样能装能用
 let useGlass: Bool = {
+#if compiler(>=6.2)
     if #available(macOS 26.0, *) { return !dumpMode }
+#endif
     return false
 }()
 
@@ -513,29 +521,38 @@ func quotaColors(_ used: Double?) -> [Color] {
 func remainingText(_ used: Double) -> String { "\(Int(max(0, 100 - used).rounded()))" }
 
 extension View {
-    /// 卡片：叠在玻璃面板上的一层半透明底，顶部描一道亮边，像嵌进去的一块玻璃
+    /// 卡片：叠在玻璃面板上的一块薄玻璃。底很淡（背后的桌面还透得过来），左上角一道高光边
     func card(_ radius: CGFloat = 16, glow: Color? = nil) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         return self
-            .background(shape.fill(Color.primary.opacity(0.055)))
+            .background(shape.fill(LinearGradient(colors: [Color.primary.opacity(0.075), Color.primary.opacity(0.025)],
+                                                  startPoint: .top, endPoint: .bottom)))
             .background(glow.map { c in
                 shape.fill(RadialGradient(colors: [c.opacity(0.20), c.opacity(0)], center: .topLeading, startRadius: 0, endRadius: 280))
             })
-            .overlay(shape.strokeBorder(LinearGradient(colors: [Color.white.opacity(0.20), Color.white.opacity(0.03)],
-                                                       startPoint: .top, endPoint: .bottom), lineWidth: 0.8))
-            .overlay(shape.strokeBorder(Color.primary.opacity(0.05), lineWidth: 0.5))
+            .overlay(shape.strokeBorder(LinearGradient(colors: [Color.white.opacity(0.30), Color.white.opacity(0.04), Color.white.opacity(0.12)],
+                                                       startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8))
     }
+}
+
+/// 细分隔线：没有卡片的地方用它分段
+struct Hairline: View {
+    var body: some View { Rectangle().fill(Color.primary.opacity(0.10)).frame(height: 0.5) }
 }
 
 /// 玻璃胶囊：macOS 26 起是可交互的液态玻璃（悬停、按下有反馈），之前是半透明胶囊
 struct GlassCapsule: ViewModifier {
     var tint: Color? = nil
     func body(content: Content) -> some View {
+#if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             if useGlass {
                 content.glassEffect(tint.map { Glass.regular.tint($0).interactive() } ?? Glass.regular.interactive(), in: Capsule())
             } else { fallback(content) }
         } else { fallback(content) }
+#else
+        fallback(content)
+#endif
     }
     @ViewBuilder func fallback(_ content: Content) -> some View {
         content
@@ -751,10 +768,14 @@ struct TabBar: View {
 
 struct SelectedPill: View {
     var body: some View {
+#if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             if useGlass { Capsule().fill(Color.white.opacity(0.06)).glassEffect(.regular.interactive(), in: Capsule()) }
             else { plain }
         } else { plain }
+#else
+        plain
+#endif
     }
     var plain: some View {
         Capsule().fill(Color.primary.opacity(0.14))
@@ -766,9 +787,15 @@ struct SelectedPill: View {
 /// 面板底色上的一点光：颜色跟着当前号的额度走（绿 / 琥珀 / 红）
 struct PanelGlow: View {
     @ObservedObject var m: Model
+    @Environment(\.colorScheme) var scheme
     var body: some View {
         let c = quotaColors(m.current?.util)[0]
         ZStack {
+            // 深色时上半部压暗一点（标题和大数字更清楚），往下越来越透，能看到背后的桌面
+            if scheme == .dark {
+                LinearGradient(colors: [Color.black.opacity(m.glass == "solid" ? 0.12 : 0.32), Color.black.opacity(0)],
+                               startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.6))
+            }
             RadialGradient(colors: [c.opacity(0.16), c.opacity(0)], center: UnitPoint(x: 0.12, y: 0), startRadius: 0, endRadius: 320)
             LinearGradient(colors: [Color.white.opacity(0.05), Color.white.opacity(0)], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.35))
         }
@@ -862,8 +889,7 @@ struct HeroCard: View {
                 }
             }
         }
-        .padding(16)
-        .card(18, glow: cols[0])
+        .padding(.horizontal, 4).padding(.top, 2)
     }
 }
 
@@ -917,7 +943,7 @@ struct AccountRow: View {
             }
         }
         .padding(12)
-        .card(15, glow: urgent ? .orange : nil)
+        .background(urgent ? Color.orange.opacity(0.10) : Color.clear)
     }
 
     @ViewBuilder var trailing: some View {
@@ -945,9 +971,19 @@ struct AccountRow: View {
 struct AccountsTab: View {
     @ObservedObject var m: Model
     var body: some View {
-        VStack(spacing: 10) {
+        let others = m.accts.filter { !$0.current }
+        return VStack(spacing: 16) {
             if let c = m.current { HeroCard(m: m, a: c) }
-            ForEach(m.accts.filter { !$0.current }) { a in AccountRow(m: m, a: a) }
+            if !others.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(others.enumerated()), id: \.element.id) { i, a in
+                        AccountRow(m: m, a: a)
+                        if i < others.count - 1 { Hairline().padding(.leading, 64) }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .card(16)
+            }
             if !m.events.isEmpty { upcoming }
         }
     }
@@ -966,13 +1002,12 @@ struct AccountsTab: View {
                         Text(e.time <= Date().timeIntervalSince1970 + 60 ? "现在" : hhmm(e.time))
                             .font(.system(size: 12, weight: .medium, design: .rounded)).monospacedDigit().foregroundColor(.secondary)
                     }
-                    .padding(.vertical, 8).padding(.horizontal, 12)
-                    if i < m.events.count - 1 { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5).padding(.leading, 42) }
+                    .padding(.vertical, 7)
+                    if i < m.events.count - 1 { Hairline().padding(.leading, 30) }
                 }
             }
-            .card(14)
         }
-        .padding(.top, 2)
+        .padding(.horizontal, 4)
     }
 }
 
@@ -1099,11 +1134,12 @@ struct UsageTab: View {
     }
 
     func content(_ u: Usage) -> some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 16) {
             costCard(u)
+            Hairline()
             heatCard(u)
-            if !u.accounts.isEmpty { acctCard(u) }
-            if !u.models.isEmpty { modelCard(u) }
+            if !u.accounts.isEmpty { Hairline(); acctCard(u) }
+            if !u.models.isEmpty { Hairline(); modelCard(u) }
             HStack(spacing: 6) {
                 Text("统计本机 Claude Code 的会话记录 · 花费按 API 价估算 · 更新于 \(hhmm(u.updated))")
                     .font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1).minimumScaleFactor(0.8)
@@ -1139,8 +1175,7 @@ struct UsageTab: View {
                      sub: u.since.flatMap { dayKey.date(from: $0) }.map { "自 " + dayLabel($0) })
             }
         }
-        .padding(14)
-        .card(16)
+        .padding(.horizontal, 4)
     }
 
     func heatCard(_ u: Usage) -> some View {
@@ -1157,8 +1192,7 @@ struct UsageTab: View {
             }
             Heatmap(u: u, weeks: 26)
         }
-        .padding(14)
-        .card(16)
+        .padding(.horizontal, 4)
     }
 
     func acctCard(_ u: Usage) -> some View {
@@ -1182,8 +1216,7 @@ struct UsageTab: View {
                 }
             }
         }
-        .padding(14)
-        .card(16)
+        .padding(.horizontal, 4)
     }
 
     func modelCard(_ u: Usage) -> some View {
@@ -1223,8 +1256,7 @@ struct UsageTab: View {
                 }
             }
         }
-        .padding(14)
-        .card(16)
+        .padding(.horizontal, 4)
     }
 
     func pct(_ f: Double) -> String { f >= 0.995 ? "100%" : (f < 0.01 && f > 0 ? "<1%" : "\(Int((f * 100).rounded()))%") }
@@ -1234,12 +1266,33 @@ struct UsageTab: View {
 
 struct HistoryTab: View {
     @ObservedObject var m: Model
-    @State private var filter = "all"
+    @State private var showAll = false            // 默认只看最近 7 天
+    // 展开了预热明细的日子（自检截图里展开昨天，好看到展开的样子）
+    @State private var open: Set<String> = dumpMode ? [dayKey.string(from: Date().addingTimeInterval(-86400))] : []
+    @State private var flipped: Set<String> = []  // 点过标题的日子：今天、昨天默认展开，更早的默认收起
+
+    func expanded(_ d: Day) -> Bool {
+        let recent = d.id >= dayKey.string(from: Date().addingTimeInterval(-86400))
+        return recent != flipped.contains(d.id)
+    }
 
     struct Day: Identifiable { let id: String; let title: String; var items: [HistItem] }
-    static let filters: [(String, String)] = [("all", "全部"), ("switch", "换号"), ("ping", "预热"), ("resume", "续上")]
+    enum Row: Identifiable {
+        case item(HistItem)                        // 换号、续上、预热失败：一条一行
+        case pings(String, [HistItem])             // 一天里成功的预热合成一行
+        case sub(HistItem)                         // 展开后的单次预热
+        var id: String {
+            switch self {
+            case .item(let e): return e.id.uuidString
+            case .pings(let d, _): return "pings-" + d
+            case .sub(let e): return "sub-" + e.id.uuidString
+            }
+        }
+    }
 
-    var shown: [HistItem] { filter == "all" ? m.history : m.history.filter { $0.kind == filter } }
+    var cutoff: Double { Calendar.current.startOfDay(for: Date()).timeIntervalSince1970 - 6 * 86400 }
+    var recent: [HistItem] { m.history.filter { $0.t >= cutoff } }
+    var shown: [HistItem] { showAll ? m.history : recent }
 
     var days: [Day] {
         let cal = Calendar.current
@@ -1249,6 +1302,22 @@ struct HistoryTab: View {
             let key = dayKey.string(from: d)
             let title = cal.isDateInToday(d) ? "今天" : (cal.isDateInYesterday(d) ? "昨天" : dayLabel(d))
             if out.last?.id == key { out[out.count - 1].items.append(e) } else { out.append(Day(id: key, title: title, items: [e])) }
+        }
+        return out
+    }
+
+    func rows(_ d: Day) -> [Row] {
+        let pings = d.items.filter { $0.kind == "ping" && $0.ok }
+        var out: [Row] = [], placed = false
+        for e in d.items {
+            if e.kind == "ping" && e.ok && pings.count > 1 {
+                if placed { continue }
+                placed = true
+                out.append(.pings(d.id, pings))
+                if open.contains(d.id) { out += pings.map { Row.sub($0) } }
+            } else {
+                out.append(.item(e))
+            }
         }
         return out
     }
@@ -1263,52 +1332,73 @@ struct HistoryTab: View {
             .frame(maxWidth: .infinity).padding(.vertical, 34).padding(.horizontal, 16).card(16)
         } else {
             VStack(alignment: .leading, spacing: 12) {
-                filterBar
+                summary
                 if shown.isEmpty {
-                    Text("这段时间没有这类记录").font(.system(size: 12)).foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity).padding(.vertical, 24).card(14)
+                    Text("最近 7 天没有换号、预热或续上的记录").font(.system(size: 12)).foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity).padding(.vertical, 12)
                 }
-                ForEach(days) { d in
-                    VStack(alignment: .leading, spacing: 7) {
-                        SectionTitle(text: d.title, trailing: summary(d.items))
-                        VStack(spacing: 0) {
-                            ForEach(Array(d.items.enumerated()), id: \.element.id) { i, e in
-                                row(e)
-                                if i < d.items.count - 1 { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5).padding(.leading, 46) }
+                VStack(spacing: 0) {
+                    ForEach(days) { d in
+                        let rs = rows(d)
+                        let ex = expanded(d)
+                        dayHeader(d, ex)
+                        if ex {
+                            VStack(spacing: 0) {
+                                ForEach(Array(rs.enumerated()), id: \.element.id) { i, r in
+                                    rowView(r, d.id)
+                                    if needsLine(rs, i) { Hairline().padding(.leading, 32) }
+                                }
                             }
+                            .padding(.bottom, 8)
                         }
-                        .card(14)
+                        if d.id != days.last?.id { Hairline() }
                     }
                 }
+                if m.history.count > recent.count {
+                    Button(showAll ? "只看最近 7 天" : "显示更早的记录") { withAnimation(.easeInOut(duration: 0.18)) { showAll.toggle() } }
+                        .buttonStyle(GlassButtonStyle())
+                        .frame(maxWidth: .infinity)
+                }
             }
+            .padding(.horizontal, 4)
         }
     }
 
-    var filterBar: some View {
-        HStack(spacing: 6) {
-            ForEach(Self.filters, id: \.0) { f in
-                let n = f.0 == "all" ? m.history.count : m.history.filter { $0.kind == f.0 }.count
-                Button { withAnimation(.easeInOut(duration: 0.15)) { filter = f.0 } } label: {
-                    HStack(spacing: 4) {
-                        Text(f.1).font(.system(size: 11.5, weight: .semibold))
-                        Text("\(n)").font(.system(size: 10, weight: .medium, design: .rounded)).monospacedDigit().foregroundColor(.secondary)
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 4.5)
-                    .foregroundColor(filter == f.0 ? .primary : .secondary)
-                    .background(Capsule().fill(Color.primary.opacity(filter == f.0 ? 0.14 : 0.05)))
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(filter == f.0 ? 0.16 : 0.05), lineWidth: 0.6))
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
+    /// 日子的标题行：点一下展开或收起；右边是这天的汇总
+    func dayHeader(_ d: Day, _ ex: Bool) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) { if flipped.contains(d.id) { flipped.remove(d.id) } else { flipped.insert(d.id) } }
+        } label: {
+            HStack(spacing: 6) {
+                Text(d.title).font(.system(size: 12, weight: .semibold)).foregroundColor(ex ? .primary : .secondary)
+                Spacer()
+                Text(daySummary(d.items)).font(.system(size: 10.5)).foregroundColor(.secondary).monospacedDigit()
+                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundColor(.secondary)
+                    .rotationEffect(.degrees(ex ? 90 : 0))
             }
-            Spacer()
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
-    func summary(_ items: [HistItem]) -> String {
+    func daySummary(_ items: [HistItem]) -> String {
         let sw = items.filter { $0.kind == "switch" }.count
         let pg = items.filter { $0.kind == "ping" && $0.ok }.count
-        return [sw > 0 ? "换号 \(sw) 次" : nil, pg > 0 ? "预热 \(pg) 次" : nil].compactMap { $0 }.joined(separator: " · ")
+        let rs = items.filter { $0.kind == "resume" }.count
+        let bad = items.filter { $0.kind == "ping" && !$0.ok }.count
+        return [sw > 0 ? "换号 \(sw)" : nil, pg > 0 ? "预热 \(pg)" : nil, rs > 0 ? "续上 \(rs)" : nil, bad > 0 ? "失败 \(bad)" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// 最近 7 天：换了几次号、预热了几次、续上了几个任务
+    var summary: some View {
+        let r = recent
+        return HStack(alignment: .top, spacing: 8) {
+            Stat(label: "近 7 天换号", value: "\(r.filter { $0.kind == "switch" }.count) 次")
+            Stat(label: "预热", value: "\(r.filter { $0.kind == "ping" && $0.ok }.count) 次")
+            Stat(label: "续上任务", value: "\(r.filter { $0.kind == "resume" && $0.ok }.count) 次")
+        }
     }
 
     func style(_ e: HistItem) -> (String, Color) {
@@ -1320,20 +1410,74 @@ struct HistoryTab: View {
         }
     }
 
-    func row(_ e: HistItem) -> some View {
-        let s = style(e)
-        let f = DateFormatter(); f.dateFormat = "HH:mm"
-        return HStack(spacing: 10) {
-            Image(systemName: s.0).font(.system(size: 9.5, weight: .bold)).foregroundColor(.white)
-                .frame(width: 24, height: 24).background(Circle().fill(s.1.gradient))
-            VStack(alignment: .leading, spacing: 1) {
-                Text(e.text).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
-                if !e.detail.isEmpty { Text(e.detail).font(.system(size: 10.5)).foregroundColor(.secondary).lineLimit(1).minimumScaleFactor(0.85) }
+    static let hm: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
+    func time(_ t: Double) -> some View {
+        Text(Self.hm.string(from: Date(timeIntervalSince1970: t))).font(.system(size: 11, design: .rounded)).monospacedDigit().foregroundColor(.secondary)
+    }
+
+    func icon(_ name: String, _ c: Color) -> some View {
+        Image(systemName: name).font(.system(size: 8, weight: .bold)).foregroundColor(.white)
+            .frame(width: 20, height: 20).background(Circle().fill(c.gradient))
+    }
+
+    @ViewBuilder func rowView(_ r: Row, _ day: String) -> some View {
+        switch r {
+        case .item(let e):
+            let s = style(e)
+            HStack(spacing: 8) {
+                icon(s.0, s.1)
+                Text(e.text).font(.system(size: 12, weight: .medium)).lineLimit(1).layoutPriority(1)
+                Text(e.detail).font(.system(size: 10.5)).foregroundColor(.secondary).lineLimit(1)
+                Spacer(minLength: 6)
+                time(e.t)
             }
-            Spacer(minLength: 6)
-            Text(f.string(from: Date(timeIntervalSince1970: e.t))).font(.system(size: 11, design: .rounded)).monospacedDigit().foregroundColor(.secondary)
+            .padding(.vertical, 5)
+            .help(e.detail)
+        case .pings(let d, let ps):
+            let isOpen = open.contains(d)
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { if isOpen { open.remove(d) } else { open.insert(d) } }
+            } label: {
+                HStack(spacing: 8) {
+                    icon("play.fill", Color(red: 0.19, green: 0.78, blue: 0.42))
+                    Text("预热 \(ps.count) 次").font(.system(size: 12, weight: .medium)).layoutPriority(1)
+                    Text(byName(ps)).font(.system(size: 10.5)).foregroundColor(.secondary).lineLimit(1)
+                    Spacer(minLength: 6)
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundColor(.secondary)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                }
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isOpen ? "收起" : "看每次预热的时间")
+        case .sub(let e):
+            HStack(spacing: 8) {
+                Text(e.name.isEmpty ? e.text : e.name).font(.system(size: 11.5, weight: .medium)).lineLimit(1)
+                Text(e.detail).font(.system(size: 10.5)).foregroundColor(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength: 6)
+                time(e.t)
+            }
+            .padding(.leading, 30).padding(.vertical, 3)
         }
-        .padding(.vertical, 8).padding(.horizontal, 11)
+    }
+
+    /// 行间细线：展开的单次预热之间、之前不画
+    func needsLine(_ rs: [Row], _ i: Int) -> Bool {
+        guard i < rs.count - 1 else { return false }
+        if case .sub = rs[i + 1] { return false }
+        return true
+    }
+
+    /// 「A 3 次 · B 2 次」
+    func byName(_ ps: [HistItem]) -> String {
+        var order: [String] = [], n: [String: Int] = [:]
+        for p in ps.reversed() {
+            let k = p.name.isEmpty ? "?" : p.name
+            if n[k] == nil { order.append(k) }
+            n[k, default: 0] += 1
+        }
+        return order.map { "\($0) \(n[$0]!) 次" }.joined(separator: " · ")
     }
 }
 
@@ -1415,7 +1559,7 @@ struct MainView: View {
             Banner(icon: "hourglass", text: m.recReason, color: .red)
         } else if m.autoResume && !m.axTrusted {
             Banner(icon: "hand.raised.fill",
-                   text: "「自动续上」需要「辅助功能」授权（升级后系统会作废旧授权）。没有授权时，被额度打断的任务只能手动续上。",
+                   text: "「自动续上」需要「辅助功能」授权。Cduo 重装后旧授权会失效，只关掉再打开不管用：到「辅助功能」里选中 Cduo 点「−」删掉，再点「去授权」加回来。",
                    color: .gray, actionTitle: "去授权",
                    action: { requestAccessibility(); DispatchQueue.main.asyncAfter(deadline: .now() + 2) { m.axTrusted = AXIsProcessTrusted() } })
         } else if m.recAction == "switch" && m.tab == "accounts" {
@@ -1587,10 +1731,15 @@ struct SettingsView: View {
                             .font(.system(size: 11)).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                     }
                     group("外观") {
-                        row("面板颜色", note: "深色是液态玻璃的深色版；跟随系统时随 macOS 的浅色、深色切换") {
+                        row("面板颜色", note: "跟随系统时随 macOS 切换浅色、深色") {
                             Picker("", selection: binding({ m.theme }, { m.theme = $0 })) {
                                 Text("深色").tag("dark"); Text("跟随系统").tag("system")
-                            }.pickerStyle(.segmented).labelsHidden().frame(width: 150)
+                            }.pickerStyle(.segmented).labelsHidden().frame(width: 170, alignment: .trailing)
+                        }
+                        row("玻璃", note: "透明能看清背后的桌面；磨砂带模糊；实一些字最清楚") {
+                            Picker("", selection: binding({ m.glass }, { m.glass = $0 })) {
+                                Text("透明").tag("clear"); Text("磨砂").tag("frosted"); Text("实一些").tag("solid")
+                            }.pickerStyle(.segmented).labelsHidden().frame(width: 170, alignment: .trailing)
                         }
                     }
                     group("通用") {
@@ -1743,14 +1892,29 @@ func reportOverflow(_ root: NSView, name: String) {
     walk(root)
 }
 
+/// 自检截图的底：近似玻璃后面的桌面（深色时偏蓝紫、下方有一团光），真实面板里是系统的液态玻璃
+struct PreviewBackdrop: View {
+    let dark: Bool
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: dark ? [Color(red: 0.09, green: 0.09, blue: 0.13), Color(red: 0.12, green: 0.11, blue: 0.20)]
+                                        : [Color(white: 0.94), Color(red: 0.88, green: 0.89, blue: 0.96)],
+                           startPoint: .top, endPoint: .bottom)
+            RadialGradient(colors: [Color(red: 0.45, green: 0.38, blue: 0.98).opacity(dark ? 0.32 : 0.18), .clear],
+                           center: UnitPoint(x: 0.1, y: 0.95), startRadius: 0, endRadius: 380)
+            RadialGradient(colors: [Color(red: 0.30, green: 0.70, blue: 0.95).opacity(dark ? 0.16 : 0.10), .clear],
+                           center: UnitPoint(x: 1.0, y: 0.6), startRadius: 0, endRadius: 280)
+        }
+    }
+}
+
 func renderPNG<V: View>(_ view: V, _ path: String, dark: Bool) {
     let ap = NSAppearance(named: dark ? .darkAqua : .aqua)!
     // 和真实面板一样：NSHostingController 放进固定宽度、真正显示出来的面板（摆在屏幕外，看不见）。
     // 只用 NSHostingView 量「自然大小」时，分段控件之类的排版和真实面板不一样，内容超宽也看不出来
     // 底色近似真实面板：深色是压暗的玻璃，浅色是浅灰（离屏渲染画不出玻璃本身）
-    let base = dark ? Color(red: 0.075, green: 0.078, blue: 0.095) : Color(white: 0.93)
     let hc = NSHostingController(rootView: AnyView(view
-        .background(base)
+        .background(PreviewBackdrop(dark: dark))
         .environment(\.colorScheme, dark ? .dark : .light)))
     let win = NSPanel(contentRect: NSRect(x: -30000, y: -30000, width: panelWidth, height: 600),
                       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -1817,15 +1981,18 @@ final class PanelController: NSObject, NSWindowDelegate {
         if #available(macOS 13.0, *) { hosting.sizingOptions = [.preferredContentSize] }
         let host = hosting.view
         host.translatesAutoresizingMaskIntoConstraints = false
-        let container: NSView
+        var box: NSView? = nil
+#if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let g = NSGlassEffectView()
             g.cornerRadius = panelRadius
             g.style = .regular
             g.contentView = host
             glass = g
-            container = g
-        } else {
+            box = g
+        }
+#endif
+        if box == nil {
             let bg = NSVisualEffectView()
             bg.material = .popover
             bg.blendingMode = .behindWindow
@@ -1838,8 +2005,9 @@ final class PanelController: NSObject, NSWindowDelegate {
             bg.layer?.borderColor = NSColor.separatorColor.cgColor
             bg.addSubview(host)
             effect = bg
-            container = bg
+            box = bg
         }
+        let container = box!
         NSLayoutConstraint.activate([
             host.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             host.trailingAnchor.constraint(equalTo: container.trailingAnchor),
@@ -1848,23 +2016,33 @@ final class PanelController: NSObject, NSWindowDelegate {
         ])
         panel.contentView = container
         panel.delegate = self
-        applyTheme(model.theme)
+        applyTheme(model.theme, glass: model.glass)
         // 主页 ↔ 设置页高度不同：内容变了就跟着改大小，顶部位置不动
         sizeObs = hosting.observe(\.preferredContentSize, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async { if self?.isShown == true { self?.layout(animate: true) } }
         }
     }
 
-    /// dark：始终深色，玻璃压暗一些（像 QuotaView 那种深色面板）；system：跟随系统
-    func applyTheme(_ t: String) {
-        guard t != theme else { return }
-        theme = t
+    /// dark：始终深色；system：跟随系统。
+    /// 玻璃 clear：系统的透明玻璃，几乎不模糊，只在边缘折射、反光，压一层淡淡的暗色保证字看得清；
+    /// frosted：磨砂玻璃，压一点点；solid：磨砂再压暗很多（浅色时压白），字最清楚
+    func applyTheme(_ t: String, glass mode: String) {
+        guard t + mode != theme else { return }
+        theme = t + mode
         let dark = t != "system"
         panel.appearance = dark ? NSAppearance(named: .darkAqua) : nil
+#if compiler(>=6.2)
         if #available(macOS 26.0, *), let g = glass as? NSGlassEffectView {
-            g.tintColor = dark ? NSColor(red: 0.03, green: 0.03, blue: 0.05, alpha: 0.55) : nil
+            g.style = mode == "clear" ? .clear : .regular
+            let dim: CGFloat = ["clear": 0.30, "frosted": 0.12, "solid": 0.55][mode] ?? 0.30
+            if dark {
+                g.tintColor = NSColor(red: 0.03, green: 0.03, blue: 0.06, alpha: dim)
+            } else {
+                g.tintColor = mode == "frosted" ? nil : NSColor.white.withAlphaComponent(mode == "clear" ? 0.30 : 0.50)
+            }
         }
-        effect?.material = dark ? .hudWindow : .popover
+#endif
+        effect?.material = dark && mode == "solid" ? .hudWindow : .popover
     }
 
     func contentSize() -> NSSize {
@@ -1959,7 +2137,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.updateButton()
-                self.panel.applyTheme(self.model.theme)
+                self.panel.applyTheme(self.model.theme, glass: self.model.glass)
             }
         }
         setupNotifications()
