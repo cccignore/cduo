@@ -20,3 +20,19 @@ jobs:
           /usr/bin/python3 tests/test_usage.py
       - name: Build the menu bar app
         run: bash build_app.sh "$RUNNER_TEMP/build"
+
+  # 不少人的 Xcode 还是 16（没有 macOS 26 SDK，没有液态玻璃的接口）。菜单栏程序在那上面也要能编译，
+  # 玻璃效果退回成普通的毛玻璃。
+  build-older-xcode:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Switch to Xcode 16
+        run: |
+          X="$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$X" ]; then echo "::error::no Xcode 16 on this runner"; ls -d /Applications/Xcode*.app; exit 1; fi
+          sudo xcode-select -s "$X"
+          xcrun swiftc --version
+          xcrun --show-sdk-version
+      - name: Build the menu bar app
+        run: bash build_app.sh "$RUNNER_TEMP/build"

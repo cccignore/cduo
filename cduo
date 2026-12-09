@@ -489,7 +489,7 @@ def http_json(cfg: dict, url: str, data: dict | None = None, headers: dict | Non
     代理偶尔会把 TLS 连接直接掐断（「EOF occurred in violation of protocol」）或者重置连接，
     随机落在某一次请求上。只读的 GET 请求遇到这类网络错误时，稍等再试，最多再试两次。
     超时不重试：已经等了 timeout 秒，多半是真的断网了，再试只会让这一轮卡得更久。
-    POST（刷新凭据）不重试：服务器可能已经收到并换发了新凭据，再拿旧凭据重试反而会被当成登录失效。
+    POST（刷新凭据）在这里不重试，由 ensure_fresh_token 自己决定怎么补救。
     """
     px = proxy_url(cfg)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": px, "https": px} if px else {}))
@@ -636,6 +636,44 @@ def _take_refresh_lock(lock: pathlib.Path) -> bool:
         return False
 
 
+# 刷新凭据时网络在半路断了（请求发出去了、回复没收到），服务器多半已经换发了新凭据、旧的跟着作废，
+# 新的却丢在路上。等下一轮（5 分钟后）再拿旧凭据去刷，只会被告知「登录已作废」。所以马上再试：
+# 服务器若还认刚换下来的旧凭据，这一下就救回来了；不认的话，结果也和等下一轮一样，不会更糟。
+REFRESH_RETRY_WAIT = (2, 5)
+REFRESH_CUT = CDUO / "refresh-cut.json"     # 哪个号的哪份凭据刷新时断在了半路，用来说清后面作废的原因
+LOGIN_CUT = "刷新登录时网络断了，这份登录被服务器作废，要重新登录"
+
+
+def _sent_then_cut(e) -> bool:
+    """这次网络错误发生在请求发出之后（回复丢了）。连不上代理、域名解析失败、握手断开这些包在 URLError 里，请求没发出去。"""
+    if isinstance(e, urllib.error.URLError):
+        return False
+    return isinstance(e, (http.client.HTTPException, ConnectionError, TimeoutError, socket.timeout))
+
+
+def _refresh_once(cfg: dict, name: str, c: dict) -> tuple:
+    """发刷新请求，网络断了就马上再试。返回 (回复, 最后的错误, 是否有一次断在请求发出之后)。"""
+    cut, err = False, None
+    for wait in (*REFRESH_RETRY_WAIT, None):
+        try:
+            r = http_json(cfg, TOKEN_URL, {"grant_type": "refresh_token", "refresh_token": c["refreshToken"],
+                                           "client_id": CLIENT_ID, "scope": " ".join(c.get("scopes") or [])},
+                          timeout=30)
+            r["access_token"], int(r["expires_in"])
+            return r, None, cut
+        except urllib.error.HTTPError as e:     # 服务器正经回了错误码
+            return None, e, cut
+        except (OSError, http.client.HTTPException) as e:
+            err, cut = e, cut or _sent_then_cut(e)
+            if wait is None:
+                break
+            log(f"token refresh for {name} hit a network error ({e}); retrying in {wait}s")
+            time.sleep(wait)
+        except Exception as e:
+            return None, e, cut
+    return None, err, cut
+
+
 def ensure_fresh_token(cfg: dict, acct: dict, force: bool = False) -> str | None:
     """返回可用的 access token。只有 cduo 自己的 CLI 目录（owned）才会主动刷新。
 
@@ -680,16 +718,21 @@ def ensure_fresh_token(cfg: dict, acct: dict, force: bool = False) -> str | None
         _TOKEN_ERR[name] = ("凭据正在刷新，稍后再试", "other")
         return None
     try:
-        try:
-            r = http_json(cfg, TOKEN_URL, {"grant_type": "refresh_token", "refresh_token": c["refreshToken"],
-                                           "client_id": CLIENT_ID, "scope": " ".join(c.get("scopes") or [])},
-                          timeout=30)
-            access, expires_in = r["access_token"], int(r["expires_in"])
-        except Exception as e:
+        r, e, cut = _refresh_once(cfg, name, c)
+        cut_before = (read_json(REFRESH_CUT, {}).get(name) or {}).get("fp") == fp
+        if e is not None:
             err, desc = _oauth_error(e)
             log(f"token refresh failed for {name}: {e}" + (f" ({err}: {desc})" if err or desc else ""))
+            if cut and err != "invalid_grant":     # 记下来：下一轮若被告知作废，好说清是网络断在半路造成的
+                with file_lock("dead-tokens"):
+                    d = read_json(REFRESH_CUT, {})
+                    d[name] = {"fp": fp, "at": now()}
+                    write_json(REFRESH_CUT, d)
             if err == "invalid_grant":    # 登录到期或被作废：重试没用，只能重新登录
                 why = LOGIN_DEAD.get(desc.lower(), "登录已失效，要重新登录")
+                if (cut or cut_before) and desc.lower() != "refresh token expired":
+                    why = LOGIN_CUT
+                    log(f"login for {name} was lost: the network cut off a refresh halfway")
                 with file_lock("dead-tokens"):
                     d = read_json(DEAD_TOKENS, {})
                     d[name] = {"fp": fp, "why": why, "at": now()}
@@ -702,6 +745,14 @@ def ensure_fresh_token(cfg: dict, acct: dict, force: bool = False) -> str | None
             why, kind = classify_error(e)
             _TOKEN_ERR[name] = (f"凭据刷新失败：{why}", kind)
             return None
+        access, expires_in = r["access_token"], int(r["expires_in"])
+        if cut:
+            log(f"token refresh for {name} recovered after a network error")
+        if cut_before:
+            with file_lock("dead-tokens"):
+                d = read_json(REFRESH_CUT, {})
+                d.pop(name, None)
+                write_json(REFRESH_CUT, d)
         t = int(now() * 1000)
         c["accessToken"] = access
         c["refreshToken"] = r.get("refresh_token") or c["refreshToken"]
@@ -746,7 +797,25 @@ def fetch_account_usage(cfg: dict, acct: dict) -> dict:
     if sd:
         res["weekly_util"] = sd.get("utilization")
         res["weekly_resets_at"] = parse_iso(sd.get("resets_at"))
+    elif (wk := scoped_weekly(u)):
+        res["weekly_util"], res["weekly_resets_at"], res["weekly_scope"] = wk
     return res
+
+
+def scoped_weekly(u: dict):
+    """有的号没有「所有模型合计」的周额度（seven_day 是空的），只有某个模型单独的周额度，
+    写在 limits 里（kind=weekly_scoped）。取用得最多的那条：(已用 %, 重置时间, 模型名)；没有返回 None。"""
+    best = None
+    for x in u.get("limits") or []:
+        if not isinstance(x, dict) or x.get("group") != "weekly" or x.get("kind") == "weekly_all":
+            continue
+        pct = x.get("percent_precise", x.get("percent"))
+        if pct is None:
+            continue
+        model = ((x.get("scope") or {}).get("model") or {}).get("display_name") or "部分模型"
+        if best is None or pct > best[0]:
+            best = (float(pct), parse_iso(x.get("resets_at")), model)
+    return best
 
 
 def window_running(u: dict) -> bool:
@@ -811,14 +880,15 @@ def decision_resets(u: dict):
     return None
 
 
+# 只限某个模型的周额度（weekly_scope）不挡别的模型，换号、预热都只看「所有模型合计」的那条
 def weekly_tight(u: dict) -> bool:
     w = (u or {}).get("weekly_util")
-    return w is not None and w >= WEEKLY_TIGHT
+    return w is not None and not u.get("weekly_scope") and w >= WEEKLY_TIGHT
 
 
 def weekly_out(u: dict) -> bool:
     w = (u or {}).get("weekly_util")
-    return w is not None and w >= 99.5
+    return w is not None and not u.get("weekly_scope") and w >= 99.5
 
 
 def with_history(prev: dict, u: dict) -> dict:
@@ -845,9 +915,10 @@ def carry_stale(prev: dict, u: dict) -> dict:
         u["stale_util"], u["stale_resets_at"] = prev.get("util"), prev["resets_at"]
     elif (prev.get("stale_resets_at") or 0) > now():
         u["stale_util"], u["stale_resets_at"] = prev.get("stale_util"), prev["stale_resets_at"]
-    for k in ("weekly_util", "weekly_resets_at", "hist"):
-        if k in prev and k not in u:
-            u[k] = prev[k]
+    if "weekly_util" not in u:          # 这次没读到：沿用上次的周额度（三项一起，免得对不上）
+        u.update({k: prev[k] for k in ("weekly_util", "weekly_resets_at", "weekly_scope") if k in prev})
+    if "hist" in prev and "hist" not in u:
+        u["hist"] = prev["hist"]
     return u
 
 
@@ -3193,6 +3264,7 @@ def cmd_status(args, cfg):
                                     "stale_util": v.get("stale_util") if stale else None,
                                     "ok_at": u.get("ok_at"),
                                     "weekly_util": u.get("weekly_util"), "weekly_resets_at": u.get("weekly_resets_at"),
+                                    "weekly_scope": u.get("weekly_scope"),
                                     "eta": eta_of(v), "prewarm": a.get("prewarm", True), "ping_fail": fail,
                                     "has_profile": has_profile(a["name"]),
                                     "desktop_current": st.get("desktop_current") == a["name"],
@@ -3222,8 +3294,8 @@ def cmd_status(args, cfg):
             eta = eta_of(u)
             if eta:
                 bar += f"  {C['y']}按现在的速度约 {hhmm(eta)} 用完{C['r']}"
-            if u.get("weekly_util"):
-                bar += f"  {C['d']}本周已用 {u['weekly_util']:.0f}%{C['r']}"
+            if u.get("weekly_util") is not None and (u["weekly_util"] or u.get("weekly_scope")):
+                bar += f"  {C['d']}本周{(' ' + u['weekly_scope'] + ' ') if u.get('weekly_scope') else ''}已用 {u['weekly_util']:.0f}%{C['r']}"
         prof = "" if has_profile(a["name"]) else f"  {C['y']}(还没在桌面版登录：cduo login-desktop {a['name']}){C['r']}"
         if not a.get("prewarm", True):
             prof += f"  {C['d']}(不参与预热){C['r']}"

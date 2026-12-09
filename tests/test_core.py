@@ -111,6 +111,7 @@ ok(m.recommend(dict(cfg, auto_switch="idle"), st)["action"] == "wait", "both use
 
 # ───── 2. 凭据续期：刷新失败不误报"过期" ─────
 calls = []
+m.REFRESH_RETRY_WAIT = (0, 0)
 def http_fail(c, url, data=None, headers=None, timeout=20):
     calls.append(url); raise OSError("network down")
 m.http_json = http_fail
@@ -133,6 +134,23 @@ saved = json.loads((H/"cli"/"A"/".credentials.json").read_text())["claudeAiOauth
 ok(saved["accessToken"] == "tokA2" and saved["refreshToken"] == "r2", "refreshed token is saved")
 u = m.fetch_account_usage(cfg, ACC_A)
 ok(u["ok"] and u["util"] == 42.0, "usage fetched with the new token")
+# 只有某个模型单独的周额度（seven_day 为空，写在 limits 里）：读出来、标上模型名，但不拿它挡换号
+def http_scoped(c, url, data=None, headers=None, timeout=20):
+    return {"five_hour": {"utilization": 26, "resets_at": "2099-01-01T00:00:00Z"}, "seven_day": None,
+            "limits": [{"kind": "session", "group": "session", "percent": 26},
+                       {"kind": "weekly_scoped", "group": "weekly", "percent": 100, "percent_precise": 99.8,
+                        "resets_at": "2099-01-02T00:00:00Z", "scope": {"model": {"display_name": "Fable"}}}]}
+m.http_json = http_scoped
+u = m.fetch_account_usage(cfg, ACC_A)
+ok(u["weekly_util"] == 99.8 and u["weekly_scope"] == "Fable" and u["weekly_resets_at"],
+   f"a model-only weekly limit is read with its model name: {u.get('weekly_util')} {u.get('weekly_scope')}")
+ok(not m.weekly_out(u) and not m.weekly_tight(u), "a model-only weekly limit doesn't block switching or prewarming")
+ok(m.weekly_out({"weekly_util": 100}) and m.weekly_tight({"weekly_util": 95}), "the all-model weekly limit still does")
+nxt = m.carry_stale(u, {"ok": False})
+ok(nxt.get("weekly_scope") == "Fable" and nxt.get("weekly_util") == 99.8, "a failed read keeps last week's numbers together")
+nxt = m.carry_stale(u, {"ok": True, "weekly_util": 10, "weekly_resets_at": 1})
+ok("weekly_scope" not in nxt, "an all-model weekly limit read later doesn't inherit the old model name")
+m.http_json = http_ok
 
 # 登录到期或被作废（invalid_grant）：说清原因，记住这份凭据不再拿去试；重新登录换了凭据后照常刷新
 import urllib.error
@@ -160,6 +178,42 @@ ok(m.ensure_fresh_token(cfg, ACC_A) == "tokA2", "after logging in again (new ref
 u = m.fetch_account_usage(cfg, ACC_A)
 ok(abs((u.get("login_expires_at") or 0) - (time.time() + 2 * 86400)) < 5, "usage carries when the login expires")
 m.DEAD_TOKENS.unlink()
+
+# 刷新时网络断在半路（请求发出去了、回复丢了）：马上再试；救回来就照常用，救不回来就说清是网络造成的
+import http.client
+def seq(*steps):
+    todo = list(steps)
+    def f(c, url, data=None, headers=None, timeout=20):
+        x = todo.pop(0)
+        if callable(x): return x(c, url, data, headers, timeout)
+        calls.append(url)
+        if isinstance(x, BaseException): raise x
+        return x
+    return f
+m.http_json = seq(http.client.RemoteDisconnected("Remote end closed connection without response"),
+                  {"access_token": "tokA3", "refresh_token": "r3", "expires_in": 3600}); calls.clear()
+creds_r(-60, "r-cut1")
+ok(m.ensure_fresh_token(cfg, ACC_A) == "tokA3" and len(calls) == 2, "the reply got lost → retried at once, and the login is kept")
+m.http_json = seq(http.client.IncompleteRead(b""), dead_login("Refresh token not found or invalid")); calls.clear()
+creds_r(-60, "r-cut2")
+ok(m.ensure_fresh_token(cfg, ACC_A) is None and m._TOKEN_ERR["A"][0] == m.LOGIN_CUT and len(calls) == 2,
+   f"retried, but the server had already swapped it → says the network cut the refresh: {m._TOKEN_ERR.get('A')}")
+m.http_json = seq(*[http.client.RemoteDisconnected("x")] * 3); calls.clear()
+creds_r(-60, "r-cut3")
+ok(m.ensure_fresh_token(cfg, ACC_A) is None and len(calls) == 3 and "刷新失败" in m._TOKEN_ERR["A"][0],
+   f"cut off on every try → a network error for now: {m._TOKEN_ERR.get('A')}")
+m.http_json = dead_login("Refresh token not found or invalid"); calls.clear()
+ok(m.ensure_fresh_token(cfg, ACC_A) is None and m._TOKEN_ERR["A"][0] == m.LOGIN_CUT,
+   "next round the server says revoked → blamed on the refresh that was cut off")
+m.http_json = seq(*[m.urllib.error.URLError(OSError("EOF occurred in violation of protocol"))] * 2,
+                  dead_login("Refresh token not found or invalid")); calls.clear()
+creds_r(-60, "r-cut4")
+ok(m.ensure_fresh_token(cfg, ACC_A) is None and len(calls) == 3 and m._TOKEN_ERR["A"][0] == "登录已作废，要重新登录",
+   "the request never left (proxy down) → retried, and a revoke isn't blamed on the network")
+m.http_json = seq(http.client.RemoteDisconnected("x"), {"access_token": "tokA4", "refresh_token": "r4", "expires_in": 3600})
+creds_r(-60, "r-cut5")
+ok(m.ensure_fresh_token(cfg, ACC_A) == "tokA4", "a later good refresh works as usual")
+m.DEAD_TOKENS.unlink(); m.REFRESH_CUT.unlink(missing_ok=True)
 creds("A", 3600, "tokA")
 
 # 登录失效、快到期：几个号合成一条通知，点它重新登录；同一件事一天只提醒一次

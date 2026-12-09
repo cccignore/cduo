@@ -141,6 +141,7 @@ struct Acct: Identifiable, Equatable {
     var staleUtil: Double? = nil, okAt: Double? = nil   // 读不到时：上次读到的数、什么时候读到的
     var weekly: Double? = nil, eta: Double? = nil       // 本周已用、按现在的速度几点用完
     var weeklyResetsAt: Double? = nil
+    var weeklyScope: String? = nil         // 这条周额度只限某个模型（比如 Fable），不是所有模型合计
     var prewarm = true
     var pingFailKind: String? = nil, pingRetryAt: Double? = nil
     var loginExpiresAt: Double? = nil      // 登录几点到期（学校、企业账号有最长期限，到期要重新登录）
@@ -343,6 +344,10 @@ final class Model: ObservableObject {
     @Published var glass: String = UserDefaults.standard.string(forKey: "panelGlass") ?? "clear" {
         didSet { if !dumpMode { UserDefaults.standard.set(glass, forKey: "panelGlass") } }
     }
+    /// 「自动续上需要辅助功能授权」的提示条被关掉了：不再在面板顶上提醒，设置页里那一行还在
+    @Published var hideAXBanner: Bool = UserDefaults.standard.bool(forKey: "hideAXBanner") {
+        didSet { if !dumpMode { UserDefaults.standard.set(hideAXBanner, forKey: "hideAXBanner") } }
+    }
     var onSwitchError: ((String) -> Void)?
 
     /// 当前号按现在的速度 1 小时内会用完（而且在刷新之前）：返回预计时间
@@ -413,7 +418,7 @@ final class Model: ObservableObject {
                         hasProfile: $0["has_profile"] as? Bool ?? false, current: $0["desktop_current"] as? Bool ?? false,
                         errorKind: $0["error_kind"] as? String, staleUtil: $0["stale_util"] as? Double,
                         okAt: $0["ok_at"] as? Double, weekly: $0["weekly_util"] as? Double, eta: $0["eta"] as? Double,
-                        weeklyResetsAt: $0["weekly_resets_at"] as? Double,
+                        weeklyResetsAt: $0["weekly_resets_at"] as? Double, weeklyScope: $0["weekly_scope"] as? String,
                         prewarm: $0["prewarm"] as? Bool ?? true,
                         pingFailKind: pf?["kind"] as? String, pingRetryAt: pf?["retry_at"] as? Double,
                         loginExpiresAt: $0["login_expires_at"] as? Double)
@@ -677,6 +682,7 @@ struct Banner: View {
     let icon: String, text: String, color: Color
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
+    var onClose: (() -> Void)? = nil
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
             Image(systemName: icon).foregroundColor(color).font(.system(size: 13, weight: .semibold))
@@ -684,6 +690,13 @@ struct Banner: View {
             Spacer(minLength: 0)
             if let t = actionTitle, let act = action {
                 Button(t, action: act).buttonStyle(GlassButtonStyle())
+            }
+            if let close = onClose {
+                Button(action: close) {
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundColor(.secondary)
+                        .frame(width: 18, height: 18).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help("不再提醒（设置里还能找到）")
             }
         }
         .padding(11)
@@ -890,7 +903,7 @@ struct HeroCard: View {
             if let w = a.weekly {
                 VStack(spacing: 6) {
                     HStack {
-                        Text("本周额度").font(.system(size: 11)).foregroundColor(.secondary)
+                        Text(a.weeklyScope.map { "本周额度（\($0)）" } ?? "本周额度").font(.system(size: 11)).foregroundColor(.secondary)
                         Spacer()
                         Text("剩余 \(remainingText(w))%" + (a.weeklyResetsAt.map { " · \(weekday($0)) 重置" } ?? ""))
                             .font(.system(size: 11)).foregroundColor(.secondary).monospacedDigit()
@@ -1602,11 +1615,12 @@ struct MainView: View {
                    color: .orange, actionTitle: "提前登录", action: { openLogin(m.soonLogins.map { $0.name }) })
         } else if m.recAction == "wait" {
             Banner(icon: "hourglass", text: m.recReason, color: .red)
-        } else if m.autoResume && !m.axTrusted {
+        } else if m.autoResume && !m.axTrusted && !m.hideAXBanner {
             Banner(icon: "hand.raised.fill",
                    text: "「自动续上」需要「辅助功能」授权。Cduo 重装后旧授权会失效，只关掉再打开不管用：到「辅助功能」里选中 Cduo 点「−」删掉，再点「去授权」加回来。",
                    color: .gray, actionTitle: "去授权",
-                   action: { requestAccessibility(); DispatchQueue.main.asyncAfter(deadline: .now() + 2) { m.axTrusted = AXIsProcessTrusted() } })
+                   action: { requestAccessibility(); DispatchQueue.main.asyncAfter(deadline: .now() + 2) { m.axTrusted = AXIsProcessTrusted() } },
+                   onClose: { m.hideAXBanner = true })
         } else if m.recAction == "switch" && m.tab == "accounts" {
             // 「另一个号快到期，可以先用它」：只是提示，不抢眼，也只在账号页显示
             Banner(icon: "lightbulb", text: "可以先用 \(m.display(m.recTarget))：\(m.recReason)", color: .gray)
