@@ -59,6 +59,12 @@ func openInTerminal(_ sub: String) {
                             configuration: NSWorkspace.OpenConfiguration())
 }
 
+/// 在「终端」里依次重新登录这几个号
+func openLogin(_ names: [String]) {
+    guard !names.isEmpty else { return }
+    openInTerminal("login " + names.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " "))
+}
+
 func requestAccessibility() {
     let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
     if !AXIsProcessTrustedWithOptions(opts) {
@@ -137,6 +143,7 @@ struct Acct: Identifiable, Equatable {
     var weeklyResetsAt: Double? = nil
     var prewarm = true
     var pingFailKind: String? = nil, pingRetryAt: Double? = nil
+    var loginExpiresAt: Double? = nil      // 登录几点到期（学校、企业账号有最长期限，到期要重新登录）
     var display: String { label.isEmpty ? name : label }
 }
 
@@ -157,6 +164,26 @@ func errorText(_ kind: String?) -> String {
     case "server": return "Anthropic 服务端出错"
     default: return "额度读取失败"
     }
+}
+
+/// 读不到额度的原因：登录的问题用命令行给的具体说法（到期、作废），其他按类型
+func acctErrorText(_ a: Acct) -> String {
+    if a.errorKind == "login", let e = a.error, e.hasPrefix("登录") { return e }
+    return errorText(a.errorKind)
+}
+
+/// 「今天 04:37」「明天 04:37」「12月12日 04:37」
+func whenText(_ ts: Double) -> String {
+    let d = Date(timeIntervalSince1970: ts), cal = Calendar.current
+    let f = DateFormatter(); f.dateFormat = cal.isDateInToday(d) || cal.isDateInTomorrow(d) ? "HH:mm" : "M月d日 HH:mm"
+    return (cal.isDateInToday(d) ? "今天 " : cal.isDateInTomorrow(d) ? "明天 " : "") + f.string(from: d)
+}
+
+/// 登录 3 天内到期：提前提醒，免得哪天突然读不到额度
+func loginSoon(_ a: Acct) -> Bool {
+    guard a.util != nil, let x = a.loginExpiresAt else { return false }
+    let left = x - Date().timeIntervalSince1970
+    return left > 0 && left < 3 * 86400
 }
 
 struct Event: Identifiable {
@@ -310,6 +337,9 @@ final class Model: ObservableObject {
         didSet { if !dumpMode { UserDefaults.standard.set(theme, forKey: "panelTheme") } }
     }
     /// 玻璃：clear 透明（几乎不模糊，背后的桌面看得清），frosted 磨砂，solid 实一些（字最清楚）
+    /// 登录已经失效的号、3 天内到期的号（提示条和通知用）
+    var deadLogins: [Acct] { accts.filter { $0.util == nil && $0.errorKind == "login" } }
+    var soonLogins: [Acct] { accts.filter { loginSoon($0) } }
     @Published var glass: String = UserDefaults.standard.string(forKey: "panelGlass") ?? "clear" {
         didSet { if !dumpMode { UserDefaults.standard.set(glass, forKey: "panelGlass") } }
     }
@@ -385,7 +415,8 @@ final class Model: ObservableObject {
                         okAt: $0["ok_at"] as? Double, weekly: $0["weekly_util"] as? Double, eta: $0["eta"] as? Double,
                         weeklyResetsAt: $0["weekly_resets_at"] as? Double,
                         prewarm: $0["prewarm"] as? Bool ?? true,
-                        pingFailKind: pf?["kind"] as? String, pingRetryAt: pf?["retry_at"] as? Double)
+                        pingFailKind: pf?["kind"] as? String, pingRetryAt: pf?["retry_at"] as? Double,
+                        loginExpiresAt: $0["login_expires_at"] as? Double)
         }
         netDownSince = j["net_down_since"] as? Double
         updated = j["updated"] as? Double
@@ -808,6 +839,7 @@ struct PanelGlow: View {
 /// 第二行小字：按重要程度只显示一条
 func acctDetail(_ a: Acct) -> (String, Color, String)? {
     if let e = a.eta { return ("按现在的速度约 \(hhmm(e)) 用完", .orange, "speedometer") }
+    if loginSoon(a), let x = a.loginExpiresAt { return ("登录 \(whenText(x)) 到期，提前重新登录就不会断", .orange, "key") }
     if let k = a.pingFailKind, a.util != nil {
         let why = ["network": "网络", "denied": "请求被拒", "ratelimit": "限流", "login": "要登录"][k] ?? "出错"
         return ("预热失败（\(why)），" + (a.pingRetryAt.map { "\(hhmm($0)) 再试" } ?? "稍后再试"), .orange, "exclamationmark.triangle")
@@ -846,7 +878,7 @@ struct HeroCard: View {
                             Text("剩余").font(.system(size: 11)).foregroundColor(.secondary).padding(.leading, 5)
                         }
                     } else {
-                        Text(errorText(a.errorKind)).font(.system(size: 15, weight: .semibold)).foregroundColor(.orange)
+                        Text(acctErrorText(a)).font(.system(size: 15, weight: .semibold)).foregroundColor(.orange)
                             .padding(.vertical, 6)
                     }
                 }
@@ -877,6 +909,12 @@ struct HeroCard: View {
                     Stat(label: "近 7 天", value: fmtTokens(u.d7), sub: u.cost7 > 0 ? "约 \(fmtMoney(u.cost7))" : nil)
                 }
             }
+            if loginSoon(a) {
+                HStack {
+                    Spacer()
+                    Button("提前重新登录") { openInTerminal("login \(a.name)") }.buttonStyle(GlassButtonStyle(tint: .orange))
+                }
+            }
             if a.util == nil {
                 HStack {
                     Spacer()
@@ -905,7 +943,7 @@ struct AccountRow: View {
 
     var subtitle: String {
         var parts: [String] = []
-        if a.util == nil { parts.append(errorText(a.errorKind)) }
+        if a.util == nil { parts.append(acctErrorText(a)) }
         else if !a.hasProfile { parts.append("还没在桌面版登录") }
         else { parts.append(a.running ? "\(hhmm(a.resetsAt)) 刷新" : "满额 · 未开始计时") }
         if let w = a.weekly, w >= 1 { parts.append("本周剩 \(remainingText(w))%") }
@@ -1538,6 +1576,10 @@ struct MainView: View {
             Banner(icon: "wifi.exclamationmark",
                    text: "代理/网络连不上（\(hhmm(since)) 起），额度是之前读到的。自动计时先暂停，恢复后自动继续。",
                    color: .orange, actionTitle: "重试", action: { m.refresh(network: true) })
+        } else if !m.deadLogins.isEmpty {
+            Banner(icon: "person.crop.circle.badge.exclamationmark",
+                   text: "\(m.deadLogins.map { $0.display }.joined(separator: "、")) 的登录失效了，读不到额度。重新登录一次就好，每个号大约一分钟。",
+                   color: .orange, actionTitle: "重新登录", action: { openLogin(m.deadLogins.map { $0.name }) })
         } else if let w = m.waitUntil {
             Banner(icon: "hourglass",
                    text: "\(m.allText)都用完了。" + (w > 0 ? "\(hhmm(w)) 有号刷新后自动换过去" : "等额度刷新后自动换过去")
@@ -1555,6 +1597,9 @@ struct MainView: View {
             Banner(icon: "speedometer",
                    text: "按现在的速度，\(m.current?.display ?? "当前号")约 \(hhmm(e)) 用完（\(hhmm(m.current?.resetsAt)) 才刷新）。"
                        + "到时可以换个号，或者先 /compact 一下长对话。", color: .orange)
+        } else if !m.soonLogins.isEmpty, let x = m.soonLogins.compactMap({ $0.loginExpiresAt }).min() {
+            Banner(icon: "key", text: "\(m.soonLogins.map { $0.display }.joined(separator: "、")) 的登录 \(whenText(x)) 到期，到期后就读不到额度。",
+                   color: .orange, actionTitle: "提前登录", action: { openLogin(m.soonLogins.map { $0.name }) })
         } else if m.recAction == "wait" {
             Banner(icon: "hourglass", text: m.recReason, color: .red)
         } else if m.autoResume && !m.axTrusted {
@@ -2354,6 +2399,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         let c = UNMutableNotificationContent()
         c.title = title; c.body = body
         if kind.hasPrefix("suggest"), let t = target { c.categoryIdentifier = "SUGGEST"; c.userInfo = ["target": t] }
+        if kind == "login", let t = target { c.userInfo = ["login": t] }      // 点通知：打开「终端」依次重新登录
         if quiet { c.interruptionLevel = .passive }   // 不响铃、不弹横幅，只进通知中心
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
@@ -2374,6 +2420,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 }
                 NSWorkspace.shared.open(URL(string: "claude://code/continue?session=\(sid)")!)
             }
+        } else if let names = info["login"] as? String, response.actionIdentifier != UNNotificationDismissActionIdentifier {
+            DispatchQueue.main.async { openLogin(names.split(separator: " ").map(String.init)) }
         } else if let t = info["target"] as? String,
            response.actionIdentifier == "SWITCH" || response.actionIdentifier == UNNotificationDefaultActionIdentifier {
             DispatchQueue.main.async { self.model.startSwitch(t) }

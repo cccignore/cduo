@@ -3,7 +3,7 @@
 
 运行：python3 tests/test_core.py
 """
-import os, sys, json, time, pathlib, shutil, tempfile, sqlite3, threading, io, contextlib
+import os, sys, json, time, pathlib, shutil, tempfile, sqlite3, threading, io, contextlib, types
 import datetime as dt, importlib.util, importlib.machinery
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else str(pathlib.Path(__file__).resolve().parent.parent / "cduo")
@@ -133,6 +133,64 @@ saved = json.loads((H/"cli"/"A"/".credentials.json").read_text())["claudeAiOauth
 ok(saved["accessToken"] == "tokA2" and saved["refreshToken"] == "r2", "refreshed token is saved")
 u = m.fetch_account_usage(cfg, ACC_A)
 ok(u["ok"] and u["util"] == 42.0, "usage fetched with the new token")
+
+# 登录到期或被作废（invalid_grant）：说清原因，记住这份凭据不再拿去试；重新登录换了凭据后照常刷新
+import urllib.error
+def dead_login(desc):
+    def f(c, url, data=None, headers=None, timeout=20):
+        calls.append(url)
+        raise urllib.error.HTTPError(url, 400, "Bad Request", {},
+                                     io.BytesIO(json.dumps({"error": "invalid_grant", "error_description": desc}).encode()))
+    return f
+def creds_r(left_sec, refresh, login_exp=None):
+    c = {"accessToken": "tokA", "refreshToken": refresh, "expiresAt": int((time.time() + left_sec) * 1000), "scopes": ["user:inference"]}
+    if login_exp: c["refreshTokenExpiresAt"] = int(login_exp * 1000)
+    (H/"cli"/"A"/".credentials.json").write_text(json.dumps({"claudeAiOauth": c}))
+m.http_json = dead_login("Refresh token expired"); calls.clear()
+creds_r(-60, "r-old")
+ok(m.ensure_fresh_token(cfg, ACC_A) is None and m._TOKEN_ERR["A"] == ("登录到期，要重新登录", "login") and len(calls) == 1,
+   f"an expired login says so: {m._TOKEN_ERR.get('A')}")
+ok(m.ensure_fresh_token(cfg, ACC_A) is None and len(calls) == 1, "a login the server called dead isn't retried every round")
+u = m.fetch_account_usage(cfg, ACC_A)
+ok(u["error"] == "登录到期，要重新登录" and u["error_kind"] == "login" and len(calls) == 1, f"the usage row shows the reason: {u.get('error')}")
+m.http_json = dead_login("Refresh token not found or invalid"); creds_r(-60, "r-other")
+ok(m.ensure_fresh_token(cfg, ACC_A) is None and m._TOKEN_ERR["A"][0] == "登录已作废，要重新登录", "a revoked login says so")
+m.http_json = http_ok; creds_r(-60, "r-relogged", login_exp=time.time() + 2 * 86400)
+ok(m.ensure_fresh_token(cfg, ACC_A) == "tokA2", "after logging in again (new refresh token) refreshing works again")
+u = m.fetch_account_usage(cfg, ACC_A)
+ok(abs((u.get("login_expires_at") or 0) - (time.time() + 2 * 86400)) < 5, "usage carries when the login expires")
+m.DEAD_TOKENS.unlink()
+creds("A", 3600, "tokA")
+
+# 登录失效、快到期：几个号合成一条通知，点它重新登录；同一件事一天只提醒一次
+sent = []
+real_notify = m.notify
+m.notify = lambda msg, title="Cduo", kind="info", target=None: sent.append((title, msg, kind, target))
+stn = {"accounts": {"A": {"ok": True, "login_expires_at": time.time() + 30 * 3600},
+                    "B": {"ok": False, "error_kind": "login", "error": "登录到期，要重新登录"}}}
+m.login_notices(cfg, stn)
+ok(len(sent) == 2 and sent[0][0] == "B 的登录失效了" and sent[0][2:] == ("login", "B")
+   and sent[1][0] == "A 的登录快到期了" and sent[1][3] == "A" and ("明天" in sent[1][1] or "今天" in sent[1][1]), f"dead and soon logins notify: {sent}")
+m.login_notices(cfg, stn)
+ok(len(sent) == 2, "the same reminder isn't sent again the same day")
+stn["notified"] = {k: v - 86400 - 1 for k, v in stn["notified"].items()}; m.login_notices(cfg, stn)
+ok(len(sent) == 4, "a day later it reminds again")
+sent.clear(); stn["accounts"]["A"]["login_expires_at"] = time.time() + 5 * 86400; stn["accounts"]["B"] = {"ok": True}
+stn["notified"] = {}; m.login_notices(cfg, stn)
+ok(not sent, "logins that work and aren't close to expiring stay quiet")
+m.notify = real_notify
+done = []
+real_login, real_under = m.cli_login, m.under_claude_process
+m.cli_login = lambda c, a: done.append(a["name"]) or False
+m.under_claude_process = lambda: False
+import io
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    m.cmd_login(types.SimpleNamespace(name=["A", "B"]), cfg)
+ok(done == ["A", "B"], f"cduo login A B logs in both, in order: {done}")
+ok("第 2/2 个" in buf.getvalue() and "cduo login A B" in buf.getvalue(),
+   f"each account is announced and the failures are listed with a rerun command: {buf.getvalue()[-200:]}")
+m.cli_login, m.under_claude_process = real_login, real_under
 
 # ───── 3. 请求头里的版本号跟着本机 claude 走 ─────
 fake = T/"bin"/"claude"; fake.parent.mkdir(); fake.write_text("#!/bin/sh\necho '2.3.4 (Claude Code)'\n"); fake.chmod(0o755)
@@ -340,7 +398,7 @@ ok(any(p.name.endswith("before-restore") for p in logins), "the newest real back
 exited, out, err = capture(m.cmd_status, NS(json=True, cached=True), cfg)
 ok(not exited and json.loads(out)["accounts"][0]["name"] == "A", "status --json still works")
 
-# ───── 16. cduo login：授权页开在无痕窗口里 ─────
+# ───── 16. cduo login：授权页开在一个全新的浏览器窗口里 ─────
 import plistlib, types
 def fake_app(name, bid, framework=None):
     app = T/"apps"/f"{name}.app"
@@ -353,18 +411,19 @@ def fake_app(name, bid, framework=None):
 chrome, fox = fake_app("Chrome", "com.google.Chrome"), fake_app("Firefox", "org.mozilla.firefox")
 safari = fake_app("Safari", "com.apple.Safari")
 other = fake_app("Other", "com.example.browser", "Other Framework.framework")
-flags = [m.private_window_flag(x) for x in (chrome, fox, safari, other)]
-ok(flags == ["--incognito", "--private-window", None, "--incognito"], f"private-window flag per browser: {flags}")
+kinds = [m.browser_kind(x) for x in (chrome, fox, safari, other)]
+ok(kinds == ["chromium", "firefox", None, "chromium"], f"browser kind per browser: {kinds}")
 real_dbp, real_cands = m.default_browser_path, m.PRIVATE_CANDIDATES
 m.default_browser_path = lambda: safari
 m.PRIVATE_CANDIDATES = (str(T/"apps"/"Missing.app"), fox)
 helper = m.private_browser_helper({})
-ok(helper and helper[1] == "Firefox" and "--private-window" in helper[0].read_text() and os.access(helper[0], os.X_OK),
-   "default browser can't open a private window (Safari) → falls back to one that can")
+ok(helper and helper[1] == "Firefox" and '-profile "$d"' in helper[0].read_text() and os.access(helper[0], os.X_OK),
+   "default browser can't take its own profile (Safari) → falls back to one that can")
 helper = m.private_browser_helper({"login_browser": chrome})
-ok(helper and helper[1] == "Chrome" and "--incognito" in helper[0].read_text(), "login_browser in config wins")
+ok(helper and helper[1] == "Chrome" and '--user-data-dir="$d"' in helper[0].read_text()
+   and "CDUO_LOGIN_PROFILE" in helper[0].read_text(), "login_browser in config wins, and each login gets an empty profile")
 m.PRIVATE_CANDIDATES = ()
-ok(m.private_browser_helper({}) is None, "no browser that can open a private window → None")
+ok(m.private_browser_helper({}) is None, "no browser that can take its own profile → None")
 
 # ───── 17. cduo login：登成别的号会撤销，原来的登录不变 ─────
 ACC_B = cfg["accounts"][1]
@@ -373,6 +432,8 @@ fake_claude = T/"claude"
 fake_claude.write_text(f"""#!/bin/sh
 if [ "$3" = "--help" ]; then echo "  --email <email>  Pre-populate email address"; exit 0; fi
 echo "$BROWSER $*" > "{T}/claude-args"
+echo "$CDUO_LOGIN_PROFILE" > "{T}/claude-profile"; test -f "$CDUO_LOGIN_PROFILE/Local State" || exit 3
+ls -A "$CDUO_LOGIN_PROFILE" | paste -sd "|" - > "{T}/claude-profile-files"
 as=$(cat "{T}/login-as")
 printf '{{"claudeAiOauth":{{"accessToken":"new-%s","refreshToken":"r","expiresAt":9999999999999}}}}' "$as" \\
   > "$CLAUDE_CONFIG_DIR/.credentials.json"
@@ -392,7 +453,11 @@ ok(m.read_creds(ACC_B["cli_dir"])[0]["claudeAiOauth"]["accessToken"] == "tokB" a
    (json.loads(cj_b.read_text()) if cj_b.exists() else {}) and "已撤销" in out,
    "logged in as the wrong account → undone, old credentials kept")
 ok(args_seen.startswith(str(m.PRIVATE_OPEN)) and "--email b@example.com" in args_seen,
-   f"claude gets the private-window helper as BROWSER and the email prefilled: {args_seen.strip()}")
+   f"claude gets the browser helper as BROWSER and the email prefilled: {args_seen.strip()}")
+prof = pathlib.Path((T/"claude-profile").read_text().strip())
+ok(prof.parent == m.LOGIN_PROFILES and not prof.exists(), f"each login gets an empty browser profile, deleted afterwards: {prof}")
+ok((T/"claude-profile-files").read_text().strip() == "Local State|ego_config.json",
+   f"the empty profile only has the first-run-done markers, so no welcome page eats the link: {(T/'claude-profile-files').read_text()}")
 (T/"login-as").write_text(UB)
 exited, out, err = capture(m.cli_login, cfg, ACC_B)
 ok(m.read_creds(ACC_B["cli_dir"])[0]["claudeAiOauth"]["accessToken"] == "new-" + UB and "CLI 已登录" in out,

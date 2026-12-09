@@ -565,6 +565,24 @@ def cli_identity(cli_dir: str) -> dict:
             "email": a.get("emailAddress"), "org_name": a.get("organizationName")}
 
 
+_LOGIN_EXP: dict = {}   # 账号名 -> 登录几点到期。学校、企业账号的登录有最长期限，续期也不会顺延，到期只能重新登录
+# 服务器明确说作废了的续期凭据（只记指纹）：同一份凭据不再拿去试，重新登录以后自然换掉
+DEAD_TOKENS = CDUO / "dead-tokens.json"
+LOGIN_DEAD = {"refresh token expired": "登录到期，要重新登录",
+              "refresh token not found or invalid": "登录已作废，要重新登录"}
+
+
+def _oauth_error(e) -> tuple:
+    """OAuth 接口回的 (error, error_description)；不是 HTTP 错误或读不出来就是两个空串。"""
+    if not isinstance(e, urllib.error.HTTPError):
+        return "", ""
+    try:
+        j = json.loads(e.read() or b"{}")
+    except Exception:
+        return "", ""
+    return str(j.get("error") or ""), str(j.get("error_description") or "")
+
+
 _TOKEN_ERR: dict = {}   # 账号名 -> (最近一次拿不到 token 的原因, 类型)，显示在额度那一栏
 
 # 出错的类型决定菜单栏给什么按钮：只有 login 才让人去「重新登录」，其余给「重试」
@@ -630,6 +648,8 @@ def ensure_fresh_token(cfg: dict, acct: dict, force: bool = False) -> str | None
         _TOKEN_ERR[name] = ("未登录", "login")
         return None
     c = full["claudeAiOauth"]
+    if c.get("refreshTokenExpiresAt"):
+        _LOGIN_EXP[name] = c["refreshTokenExpiresAt"] / 1000
     left = c.get("expiresAt", 0) / 1000 - now()
     usable = c.get("accessToken") if left > 60 else None     # 还能用（留 1 分钟余量）
     if left > 20 * 60 and not force:
@@ -638,6 +658,12 @@ def ensure_fresh_token(cfg: dict, acct: dict, force: bool = False) -> str | None
     if not acct.get("owned") or not c.get("refreshToken"):
         if not usable:
             _TOKEN_ERR[name] = ("凭据过期" + ("" if acct.get("owned") else "（共用目录要由 claude 自己续期）"), "login")
+        return usable
+    fp = hashlib.sha256(c["refreshToken"].encode()).hexdigest()[:16]
+    dead = read_json(DEAD_TOKENS, {}).get(name) or {}
+    if dead.get("fp") == fp:          # 这份凭据服务器已经说过作废了：不再去试，等重新登录
+        if not usable:
+            _TOKEN_ERR[name] = (dead.get("why") or "登录已失效，要重新登录", "login")
         return usable
     lock = pathlib.Path(cli_dir) / ".oauth_refresh.lock"
     if not _take_refresh_lock(lock):
@@ -660,7 +686,17 @@ def ensure_fresh_token(cfg: dict, acct: dict, force: bool = False) -> str | None
                           timeout=30)
             access, expires_in = r["access_token"], int(r["expires_in"])
         except Exception as e:
-            log(f"token refresh failed for {name}: {e}")
+            err, desc = _oauth_error(e)
+            log(f"token refresh failed for {name}: {e}" + (f" ({err}: {desc})" if err or desc else ""))
+            if err == "invalid_grant":    # 登录到期或被作废：重试没用，只能重新登录
+                why = LOGIN_DEAD.get(desc.lower(), "登录已失效，要重新登录")
+                with file_lock("dead-tokens"):
+                    d = read_json(DEAD_TOKENS, {})
+                    d[name] = {"fp": fp, "why": why, "at": now()}
+                    write_json(DEAD_TOKENS, d)
+                if not usable:
+                    _TOKEN_ERR[name] = (why, "login")
+                return usable
             if usable:            # 刷新失败但旧 token 还没过期：先用着，下一轮再刷
                 return usable
             why, kind = classify_error(e)
@@ -688,6 +724,7 @@ def ensure_fresh_token(cfg: dict, acct: dict, force: bool = False) -> str | None
 def fetch_account_usage(cfg: dict, acct: dict) -> dict:
     res = {"fetched": now(), "util": None, "resets_at": None, "ok": False, "error": None, "no5h": False}
     tok = ensure_fresh_token(cfg, acct)
+    res["login_expires_at"] = _LOGIN_EXP.get(acct["name"])
     if not tok:
         res["error"], res["error_kind"] = _TOKEN_ERR.get(acct["name"]) or ("凭据过期/未登录", "login")
         return res
@@ -1917,6 +1954,49 @@ def _notify_once(st: dict, key: str, msg: str, title: str, kind: str = "info", t
     seen[key] = now()
 
 
+LOGIN_SOON = 2 * 86400     # 登录到期前这么久开始发通知提醒（面板上提前 3 天就显示）
+
+
+def day_hhmm(ts) -> str:
+    """「今天 04:37」「明天 04:37」「1月6日 04:37」"""
+    d, today = dt.datetime.fromtimestamp(ts).date(), dt.date.today()
+    pre = "今天 " if d == today else "明天 " if d == today + dt.timedelta(days=1) else f"{d.month}月{d.day}日 "
+    return pre + hhmm(ts)
+
+
+def login_notices(cfg: dict, st: dict) -> None:
+    """登录已经失效、或者两天内到期：发一条通知（几个号合成一条），点它打开「终端」依次重新登录。
+
+    同一件事每天最多提醒一次（notified 里的记录一天后清掉）。重新登录以后凭据换了，自然不再提醒。
+    """
+    seen = st["notified"] = {k: v for k, v in (st.get("notified") or {}).items() if now() - v < 86400}
+    dead = read_json(DEAD_TOKENS, {}) or {}
+    gone, soon = [], []
+    for a in cfg["accounts"]:
+        u = st["accounts"].get(a["name"], {})
+        exp = u.get("login_expires_at") or 0
+        if not u.get("ok") and u.get("error_kind") == "login":
+            key = f"login-dead:{a['name']}:{(dead.get(a['name']) or {}).get('fp') or int(exp)}"
+            if key not in seen:
+                gone.append((a["name"], key))
+        elif u.get("ok") and 0 < exp - now() < LOGIN_SOON:
+            key = f"login-soon:{a['name']}:{int(exp)}"
+            if key not in seen:
+                soon.append((a["name"], key, exp))
+    if gone:
+        notify("读不到额度、也不能预热了。点这里打开「终端」重新登录，每个号大约一分钟。",
+               "、".join(lbl(cfg, n) for n, _ in gone) + " 的登录失效了", kind="login",
+               target=" ".join(n for n, _ in gone))
+        for _, k in gone:
+            seen[k] = now()
+    if soon:
+        notify(f"{day_hhmm(min(e for *_, e in soon))} 到期，到期后就读不到额度了。点这里提前重新登录，每个号大约一分钟。",
+               "、".join(lbl(cfg, n) for n, *_ in soon) + " 的登录快到期了", kind="login",
+               target=" ".join(n for n, *_ in soon))
+        for _, k, _ in soon:
+            seen[k] = now()
+
+
 def notify_policy(cfg: dict, st: dict, rec: dict, inter: list) -> None:
     """「快用完提醒」模式下发哪些通知：只在需要你动手时打扰你，同一件事每个窗口只提醒一次。
 
@@ -2090,6 +2170,8 @@ def tick(cfg: dict, verbose: bool = False, allow_ping: bool = True) -> dict:
         if mode == "notify" and not (limit_auto and exhausted):
             # 「只显示」不发通知；撞额度时会自动换（或在等刷新），也不再发「该换了」的建议
             notify_policy(cfg, st, rec, inter)
+        if mode != "off":       # 「只显示」不发通知；其余两种模式都提醒登录快到期、已失效
+            login_notices(cfg, st)
         if rec.get("action") != "switch" and not str(st.get("last_notified") or "").startswith("wait:"):
             st["last_notified"] = None
         _save_tick_state(cfg, st, notified0)
@@ -3114,7 +3196,8 @@ def cmd_status(args, cfg):
                                     "eta": eta_of(v), "prewarm": a.get("prewarm", True), "ping_fail": fail,
                                     "has_profile": has_profile(a["name"]),
                                     "desktop_current": st.get("desktop_current") == a["name"],
-                                    "last_ping": u.get("last_ping")})
+                                    "last_ping": u.get("last_ping"),
+                                    "login_expires_at": u.get("login_expires_at")})
         print(json.dumps(out, ensure_ascii=False))
         return
     if not cfg["accounts"]:
@@ -3317,17 +3400,20 @@ def cmd_add(args, cfg):
     print(f"✓ 已添加 {args.name}（CLI 目录 {cli_dir}）")
 
 
-# ── CLI 登录走无痕窗口 ──
-# 默认浏览器里已登录的 claude.ai / SSO 账号会顶替要登录的号，所以授权页放到默认浏览器的无痕窗口里打开。
+# ── CLI 登录用一个全新的浏览器窗口 ──
+# 默认浏览器里已登录的 claude.ai / SSO 账号会顶替要登录的号。无痕窗口也不行：同一个浏览器的无痕窗口共用一份
+# 登录状态，登完第一个号，后面的授权页都会直接跳到它。所以每次登录都给浏览器一个全新的空资料目录，
+# 不带任何账号、缓存和历史，登完把窗口关掉、目录删掉。
 # claude 打开授权页时优先用 BROWSER 环境变量指定的程序（以 URL 作唯一参数），这里给它一个小脚本。
 
 PRIVATE_OPEN = CDUO / "open-private"
+LOGIN_PROFILES = CDUO / "login-browser"
 CHROMIUM_IDS = {"com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser", "org.chromium.Chromium",
                 "com.vivaldi.Vivaldi", "com.citrolabs.ego.lite"}
 
 
-def private_window_flag(app: str):
-    """这个浏览器打开无痕窗口用的命令行参数；不支持返回 None（比如 Safari）。"""
+def browser_kind(app: str):
+    """"chromium" / "firefox"：能用命令行指定一个单独的资料目录；不支持返回 None（比如 Safari）。"""
     p = pathlib.Path(app)
     try:
         with open(p / "Contents/Info.plist", "rb") as f:
@@ -3335,9 +3421,9 @@ def private_window_flag(app: str):
     except Exception:
         bid = ""
     if bid.startswith("org.mozilla."):
-        return "--private-window"
+        return "firefox"
     if bid in CHROMIUM_IDS or any((p / "Contents/Frameworks").glob("* Framework.framework")):
-        return "--incognito"
+        return "chromium"
     return None
 
 
@@ -3346,26 +3432,64 @@ PRIVATE_CANDIDATES = ("/Applications/Google Chrome.app", "/Applications/Microsof
 
 
 def private_browser_helper(cfg: dict | None = None):
-    """生成给 BROWSER 用的脚本：在无痕窗口里打开 URL。返回 (脚本路径, 浏览器名)，做不到返回 None。
+    """生成给 BROWSER 用的脚本：用 $CDUO_LOGIN_PROFILE 这个空资料目录开一个单独的浏览器窗口打开 URL。
+    返回 (脚本路径, 浏览器名)，做不到返回 None。
 
-    依次试 config 里的 login_browser、默认浏览器、常见的 Chromium/Firefox；Safari 没有命令行开隐私窗口的办法，会被跳过。
+    依次试 config 里的 login_browser、默认浏览器、常见的 Chromium/Firefox；Safari 没法用命令行指定资料目录，会被跳过。
     """
     import shlex
     tries = [(cfg or {}).get("login_browser"), default_browser_path()] + list(PRIVATE_CANDIDATES)
-    app = flag = None
+    app = kind = None
     for t in tries:
         if t and pathlib.Path(t).exists():
-            flag = private_window_flag(t)
-            if flag:
+            kind = browser_kind(t)
+            if kind:
                 app = t
                 break
     if not app:
         return None
+    args = ('-profile "$d" -no-remote -new-instance' if kind == "firefox"
+            else '--user-data-dir="$d" --no-first-run --no-default-browser-check')
     CDUO.mkdir(parents=True, exist_ok=True)
-    PRIVATE_OPEN.write_text("#!/bin/zsh\n# cduo 生成：在无痕窗口里打开登录链接，免得浏览器里已登录的其他账号顶替\n"
-                            f"exec /usr/bin/open -na {shlex.quote(app)} --args {flag} \"$1\"\n", encoding="utf-8")
+    PRIVATE_OPEN.write_text("#!/bin/zsh\n# cduo 生成：用一个全新的空浏览器资料目录打开登录链接，不带任何已登录的账号、缓存和历史\n"
+                            'd="${CDUO_LOGIN_PROFILE:-$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/cduo-login.XXXXXX")}"\n'
+                            f"exec /usr/bin/open -na {shlex.quote(app)} --args {args} \"$1\"\n", encoding="utf-8")
     os.chmod(PRIVATE_OPEN, 0o755)
     return PRIVATE_OPEN, pathlib.Path(app).stem
+
+
+# 空资料目录里先写好「首次运行已完成」。不写的话 Chromium 会先弹首次运行的页面，
+# ego lite 还会进自己的欢迎引导并重启一次，重启时把授权链接丢了，窗口也不在当前屏幕上。
+LOGIN_PROFILE_SEED = {
+    "Local State": {"browser": {"first_run_finished": True},
+                    "ego": {"welcome_page_shown": True, "metrics_consent": {"answered": True},
+                            "onboarding_imported_browser_data": 0, "onboarding_vertical_tabs": False,
+                            "workspace_button": {"hint_shown": True}}},
+    "ego_config.json": {"not_first_run": True, "uninstalled_agent_skill_links_removed": True},
+}
+
+
+def new_login_profile() -> pathlib.Path:
+    """给这一次登录建一个空的浏览器资料目录（没有账号、缓存和历史）；顺手删掉以前没清掉的。"""
+    LOGIN_PROFILES.mkdir(parents=True, exist_ok=True)
+    for old in LOGIN_PROFILES.iterdir():
+        if now() - old.stat().st_mtime > 86400:
+            close_login_browser(old)
+    d = LOGIN_PROFILES / f"{int(now())}-{os.getpid()}"
+    d.mkdir()
+    for name, data in LOGIN_PROFILE_SEED.items():
+        (d / name).write_text(json.dumps(data), encoding="utf-8")
+    return d
+
+
+def close_login_browser(d: pathlib.Path) -> None:
+    """关掉用这个资料目录开的浏览器窗口，再把目录删掉，登录状态一点不留。"""
+    subprocess.run(["pkill", "-TERM", "-f", "--", str(d)], capture_output=True)
+    for _ in range(30):
+        if subprocess.run(["pgrep", "-f", "--", str(d)], capture_output=True).returncode != 0:
+            break
+        time.sleep(0.1)
+    shutil.rmtree(d, ignore_errors=True)
 
 
 def _undo_cli_login(cli_dir: str, creds, where, oauth_account) -> None:
@@ -3407,17 +3531,23 @@ def cli_login(cfg, a) -> bool:
     old_oa = (read_json(claude_json_path(cli_dir), {}) or {}).get("oauthAccount")
     env = clean_env(cfg, cli_dir)
     who = f"【{a['name']}】" + (f"（{a['email']}）" if a.get("email") else "")
-    helper = private_browser_helper(cfg)
+    helper, profile = private_browser_helper(cfg), None
     if helper:
-        env["BROWSER"] = str(helper[0])
-        print(f"→ 在 {helper[1]} 的无痕窗口里打开 Claude Code 授权页，请用{who}登录。")
+        profile = new_login_profile()
+        env["BROWSER"], env["CDUO_LOGIN_PROFILE"] = str(helper[0]), str(profile)
+        print(f"→ 在 {helper[1]} 的一个全新窗口里打开 Claude Code 授权页（不带任何已登录的账号和缓存，登完自动关掉），"
+              f"请用{who}登录。")
     else:
         print(f"→ 打开浏览器登录{who}（Claude Code 授权页）。"
-              f"如果浏览器里已经登录着别的号，把授权链接复制到无痕/隐私窗口里打开。")
+              f"如果浏览器里已经登录着别的号，先在浏览器里退出 claude.ai，或者换一个没登录过的浏览器打开授权链接。")
     argv = [claude, "auth", "login", "--claudeai"]
     if a.get("email") and _login_has_email_flag(claude, env):
         argv += ["--email", a["email"]]     # 授权页预填这个号的邮箱
-    r = subprocess.run(argv, env=env)
+    try:
+        r = subprocess.run(argv, env=env)
+    finally:
+        if profile:
+            close_login_browser(profile)
     if r.returncode != 0:
         print("登录没有完成")
         return False
@@ -3438,18 +3568,36 @@ def cli_login(cfg, a) -> bool:
 
 
 def cmd_login(args, cfg):
-    a = get_account(cfg, args.name)
+    names = args.name if isinstance(args.name, list) else [args.name]
+    accts = [get_account(cfg, n) for n in names]
     # 要在浏览器里来回操作，放到「终端」App 里跑，进度和提示看得到
-    if under_claude_process() and open_in_terminal(["login", args.name]):
-        print(f"已在 macOS 的「终端」App 里打开 cduo login {args.name}，请切到那个窗口继续。")
+    if under_claude_process() and open_in_terminal(["login"] + names):
+        print(f"已在 macOS 的「终端」App 里打开 cduo login {' '.join(names)}，请切到那个窗口继续。")
         return
-    if cli_login(cfg, a):
+    many, done, failed = len(accts) > 1, [], []
+    if many:
+        print(f"要依次登录 {len(accts)} 个号：" + "、".join(f"{lbl(cfg, a['name'])}（{a.get('email') or '?'}）" for a in accts)
+              + "。每个号都要在浏览器里单独登录一次，登完一个再开下一个。")
+    for i, a in enumerate(accts):
+        if many:
+            print(f"\n━━━━━━━━ 第 {i + 1}/{len(accts)} 个：{lbl(cfg, a['name'])}（{a.get('email') or '?'}）━━━━━━━━")
+            if i and sys.stdin.isatty():      # 先停一下，看清下一个是哪个号再开授权页
+                with contextlib.suppress(EOFError, KeyboardInterrupt):
+                    input(f"按回车打开 {lbl(cfg, a['name'])} 的授权页，用 {a.get('email') or '这个号的邮箱'} 登录…")
+        if not cli_login(cfg, a):
+            failed.append(a["name"])
+            print(f"没登上：浏览器里没登完、或者授权页被关掉了。之后运行 cduo login {a['name']} 再来一次。")
+            continue
+        done.append(a["name"])
         u = fetch_account_usage(cfg, a)
         update_state(lambda s: s["accounts"].setdefault(a["name"], {}).update(u))
         if u.get("ok"):
             print(f"额度已能读取：{lbl(cfg, a['name'])} 已用 {u.get('util') or 0:.0f}%")
         else:
             print(f"额度暂时没读到（{u.get('error')}），稍后运行 cduo 再看。")
+    if many:
+        print("\n" + (f"{C['g']}✓ 已登录：{'、'.join(lbl(cfg, n) for n in done)}{C['r']}" if done else "一个都没登上。")
+              + (f"\n{C['y']}没登上：{'、'.join(lbl(cfg, n) for n in failed)}，再运行 cduo login {' '.join(failed)}{C['r']}" if failed else ""))
 
 
 def cmd_ping(args, cfg):
@@ -3507,9 +3655,9 @@ def cmd_config(args, cfg):
         cfg[key] = onoff(val)
     elif key in ("proxy", "claude_bin"):
         cfg[key] = val
-    elif key == "login_browser":   # cduo login 用来开无痕窗口的浏览器（.app 路径）；留空 = 默认浏览器
-        if val and not private_window_flag(val):
-            die(f"{val} 不是 cduo 认识的、能用命令行开无痕窗口的浏览器（Chrome、Edge、Brave、Firefox 等）")
+    elif key == "login_browser":   # cduo login 用来开登录窗口的浏览器（.app 路径）；留空 = 默认浏览器
+        if val and not browser_kind(val):
+            die(f"{val} 不是 cduo 认识的、能用命令行单独开一个干净窗口的浏览器（Chrome、Edge、Brave、Firefox 等）")
         cfg[key] = val
     else:
         die(f"不认识的配置项 {key}")
@@ -4026,8 +4174,8 @@ def main():
     p.add_argument("name")
     p.add_argument("--label")
     p.add_argument("--cli-dir", help="复用已有的 Claude Code 配置目录")
-    p = sub.add_parser("login", help="给账号做 CLI 登录（查额度/预热用）")
-    p.add_argument("name")
+    p = sub.add_parser("login", help="给账号做 CLI 登录（查额度/预热用），可以一次给几个号")
+    p.add_argument("name", nargs="+")
     p = sub.add_parser("capture", help="把桌面版当前登录保存为该账号的快照")
     p.add_argument("name")
     p.add_argument("--force", action="store_true")
