@@ -1151,7 +1151,11 @@ struct Heatmap: View {
         .frame(height: heatHeight)
     }
 
-    var heatHeight: CGFloat { 7 * 9 + 6 * 3 + 5 + 11 }
+    // 7 行格子（9pt）+ 6 道间距（3pt）+ 月份行。先在 Int 里算好再转：一串字面量直接推成 CGFloat，Xcode 16 会类型检查超时
+    var heatHeight: CGFloat {
+        let h: Int = 7 * 9 + 6 * 3 + 5 + 11
+        return CGFloat(h)
+    }
 
     func heatColor(_ v: Double, _ cuts: [Double]) -> Color {
         let g = quotaColors(0)[0]

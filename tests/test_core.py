@@ -510,7 +510,7 @@ ok(args_seen.startswith(str(m.PRIVATE_OPEN)) and "--email b@example.com" in args
    f"claude gets the browser helper as BROWSER and the email prefilled: {args_seen.strip()}")
 prof = pathlib.Path((T/"claude-profile").read_text().strip())
 ok(prof.parent == m.LOGIN_PROFILES and not prof.exists(), f"each login gets an empty browser profile, deleted afterwards: {prof}")
-ok((T/"claude-profile-files").read_text().strip() == "Local State|ego_config.json",
+ok(sorted((T/"claude-profile-files").read_text().strip().split("|")) == ["Local State", "ego_config.json"],
    f"the empty profile only has the first-run-done markers, so no welcome page eats the link: {(T/'claude-profile-files').read_text()}")
 (T/"login-as").write_text(UB)
 exited, out, err = capture(m.cli_login, cfg, ACC_B)
