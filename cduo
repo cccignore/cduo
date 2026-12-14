@@ -19,6 +19,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import html
 import json
 import os
 import pathlib
@@ -363,6 +364,22 @@ def profile_dir(name: str) -> pathlib.Path:
 
 def has_profile(name: str) -> bool:
     return (profile_dir(name) / "oauth.json").exists()
+
+
+def desktop_login_dead(name: str, st: dict | None = None) -> bool:
+    """切到这个号以后桌面版没登上（它的桌面版登录失效了，大约 4 周到期），而且之后还没重新保存过它的登录。"""
+    at = ((st if st is not None else load_state()).get("desktop_dead") or {}).get(name)
+    if not at:
+        return False
+    try:
+        return (profile_dir(name) / "oauth.json").stat().st_mtime <= at
+    except OSError:
+        return False
+
+
+def can_switch_to(name: str, st: dict | None = None) -> bool:
+    """有桌面版登录、而且没失效：切过去能直接用。"""
+    return has_profile(name) and not desktop_login_dead(name, st)
 
 
 # ───────────────────────── claude CLI / 网络 ─────────────────────────
@@ -1775,12 +1792,27 @@ def ensure_org_folders(cfg: dict | None = None) -> int:
     return made
 
 
-def sync_sessions(dry: bool = False, verbose: bool = False, missing_only: bool = False) -> dict:
-    """让每个 账号/组织 文件夹都拥有全部会话的侧边栏记录（只增不删，新的覆盖旧的）。
+# 会话记录里这几项各带一个「什么时候改的」：在哪个号上归档、取消归档、改名，就以那次为准同步到所有号。
+# 只看最近活动时间的话，归档、改名不算活动，换个号侧边栏就又乱了。
+SYNC_STAMPED = (("archiveSetAtMs", ("isArchived",)), ("titleSetAtMs", ("title",)))
 
+
+def _stamped(d: dict, stamp: str) -> float:
+    try:
+        return float(d.get(stamp) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def sync_sessions(dry: bool = False, verbose: bool = False, missing_only: bool = False) -> dict:
+    """让每个 账号/组织 文件夹的侧边栏都一样：会话一个不少，归档、改名、删除也跟着走。
+
+    - 会话内容以最近活动的那份为准（新的覆盖旧的）；
+    - 归档 / 取消归档、改名以最后一次改的那份为准（archiveSetAtMs / titleSetAtMs），哪怕它不是最近活动的；
+    - 在某个号上删掉的会话（留下 deleted_ 标记），其他号里也删掉（原记录先备份）。
     missing_only=True 时只补缺、不改已有记录——App 运行中也可以安全地跑。
     """
-    summary = {"folders": 0, "copied": 0, "updated": 0, "skipped_deleted": 0}
+    summary = {"folders": 0, "copied": 0, "updated": 0, "skipped_deleted": 0, "removed": 0}
     if not SESSIONS_ROOT.is_dir():
         return summary
     if not dry:
@@ -1789,11 +1821,11 @@ def sync_sessions(dry: bool = False, verbose: bool = False, missing_only: bool =
     summary["folders"] = len(folders)
     if len(folders) < 2:
         return summary
-    deleted, entries = set(), {}
+    deleted, entries = {}, {}
     for f in folders:
         for p in f.iterdir():
             if p.name.startswith("deleted_"):
-                deleted.add(_uuid_of(p.name))
+                deleted.setdefault(_uuid_of(p.name), p)
             elif p.name.startswith("local_") and p.name.endswith(".json"):
                 try:
                     data = json.loads(p.read_text(encoding="utf-8"))
@@ -1802,40 +1834,84 @@ def sync_sessions(dry: bool = False, verbose: bool = False, missing_only: bool =
                 key = (data.get("lastActivityAt") or 0, p.stat().st_mtime)
                 entries.setdefault(_uuid_of(p.name), {})[f] = (p, data, key)
     bk = None
-    written = {}  # folder -> {uid: isArchived}
+
+    def backup(f: pathlib.Path, p: pathlib.Path) -> None:
+        nonlocal bk
+        if bk is None:
+            bk = BACKUP / f"{dt.datetime.now():%Y%m%d-%H%M%S}-sessions"
+        dst = bk / f.parent.name / f.name
+        dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, dst / p.name)
+
+    written = {}  # folder -> {uid: isArchived}；None 表示删掉了
     for uid, per in entries.items():
         datas = [d for (_, d, _) in per.values()]
-        if uid in deleted or any(d.get("cliSessionId") in deleted for d in datas):
+        gone = deleted.get(uid) or next((deleted[d["cliSessionId"]] for d in datas
+                                         if d.get("cliSessionId") in deleted), None)
+        if gone:
             summary["skipped_deleted"] += 1
+            if missing_only:
+                continue
+            for f, (p, cur, _) in per.items():       # 在别的号上删掉了：这里也删，和桌面版自己删一样留个标记
+                summary["removed"] += 1
+                if verbose:
+                    print(f"  − {cur.get('title') or uid}  ×  {f.parent.name[:8]}/{f.name[:8]}")
+                if not dry:
+                    backup(f, p)
+                    marker = f / gone.name
+                    if not marker.exists():
+                        with contextlib.suppress(OSError):
+                            shutil.copy2(gone, marker)
+                    p.unlink(missing_ok=True)
+                    written.setdefault(f, {})[uid] = None      # 归档索引里也去掉
             continue
         best_p, best, best_key = max(per.values(), key=lambda x: x[2])
+        want = dict(best)
+        for stamp, keys in SYNC_STAMPED:          # 归档、改名：取最后一次改的那份
+            src = max(datas, key=lambda d: _stamped(d, stamp))
+            if _stamped(src, stamp) > _stamped(want, stamp):
+                for k in (stamp,) + keys:
+                    if k in src:
+                        want[k] = src[k]
+                    else:
+                        want.pop(k, None)
         for f in folders:
             target = f / f"local_{uid}.json"
             if f not in per:
                 summary["copied"] += 1
                 if verbose:
-                    print(f"  + {best.get('title') or uid}  →  {f.parent.name[:8]}/{f.name[:8]}")
+                    print(f"  + {want.get('title') or uid}  →  {f.parent.name[:8]}/{f.name[:8]}")
                 if not dry:
-                    _write_pointer(target, best)
-                    written.setdefault(f, {})[uid] = bool(best.get("isArchived"))
+                    _write_pointer(target, want)
+                    written.setdefault(f, {})[uid] = bool(want.get("isArchived"))
+                continue
+            if missing_only:
                 continue
             p, cur, key = per[f]
-            if not missing_only and key[0] < best_key[0] and cur != best:
-                merged = dict(best)
-                for k in PRESERVE_POINTER_KEYS:
-                    if k in cur:
-                        merged[k] = cur[k]
-                summary["updated"] += 1
-                if verbose:
-                    print(f"  ↻ {best.get('title') or uid}  →  {f.parent.name[:8]}/{f.name[:8]}")
-                if not dry:
-                    if bk is None:
-                        bk = BACKUP / f"{dt.datetime.now():%Y%m%d-%H%M%S}-sessions"
-                    dst = bk / f.parent.name / f.name
-                    dst.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(p, dst / p.name)
-                    _write_pointer(target, merged)
-                    written.setdefault(f, {})[uid] = bool(merged.get("isArchived"))
+            if key[0] < best_key[0]:
+                new = dict(want)                   # 这份落后了：整份换成最新的
+            else:
+                new = dict(cur)                    # 内容是最新的：只补上归档、改名
+                for stamp, keys in SYNC_STAMPED:
+                    for k in (stamp,) + keys:
+                        if k in want:
+                            new[k] = want[k]
+                        else:
+                            new.pop(k, None)
+            for k in PRESERVE_POINTER_KEYS:
+                if k in cur:
+                    new[k] = cur[k]
+                else:
+                    new.pop(k, None)
+            if new == cur:
+                continue
+            summary["updated"] += 1
+            if verbose:
+                print(f"  ↻ {new.get('title') or uid}  →  {f.parent.name[:8]}/{f.name[:8]}")
+            if not dry:
+                backup(f, p)
+                _write_pointer(target, new)
+                written.setdefault(f, {})[uid] = bool(new.get("isArchived"))
     for f, ws in written.items():  # 归档索引与会话里的 isArchived 保持一致
         idx_p = f / "archived-sessions.idx"
         idx = read_json(idx_p, None) or {"v": 1, "archived": []}
@@ -1851,7 +1927,7 @@ def sync_sessions(dry: bool = False, verbose: bool = False, missing_only: bool =
             _write_pointer(idx_p, idx)
     if bk is not None:
         _prune_backups()
-    if not dry and (summary["copied"] or summary["updated"]):
+    if not dry and (summary["copied"] or summary["updated"] or summary["removed"]):
         log(f"sync_sessions {summary}")
     return summary
 
@@ -1939,7 +2015,7 @@ def recommend(cfg: dict, st: dict) -> dict:
     """用'最早过期优先'（EDF）决定桌面版该用哪个号，带防抖。"""
     thr = 99.5 if cfg.get("auto_switch") == "idle" else float(cfg.get("switch_threshold", 95))
     cur = st.get("desktop_current")
-    cands = [a for a in cfg["accounts"] if has_profile(a["name"])]
+    cands = [a for a in cfg["accounts"] if can_switch_to(a["name"], st)]
     if not cands:
         return {"action": "none", "reason": "还没有桌面版登录快照"}
     info = {}
@@ -1950,14 +2026,16 @@ def recommend(cfg: dict, st: dict) -> dict:
                            "weekly_out": weekly_out(u), "weekly_tight": weekly_tight(u)}
     usable = [n for n, i in info.items() if (i["util"] is None or i["util"] < thr) and not i["weekly_out"]]
     if not usable:
-        for a in cfg["accounts"]:          # 还有额度、只是没在桌面版登录过的号
-            if has_profile(a["name"]):
+        for a in cfg["accounts"]:          # 还有额度、只是桌面版没登录（或登录失效了）的号
+            if can_switch_to(a["name"], st):
                 continue
             eu = effective_util(st["accounts"].get(a["name"], {}))
             if eu is not None and eu < thr:
+                dead = has_profile(a["name"])
                 return {"action": "need_login", "kind": "need_login", "target": a["name"], "urgent": True,
-                        "reason": f"{lbl(cfg, a['name'])} 还有额度，但还没在桌面版登录过。"
-                                  f"点它卡片上的「登录桌面版」，登录一次以后就能一键切换"}
+                        "reason": f"{lbl(cfg, a['name'])} 还有额度，但" + ("桌面版登录失效了。点它卡片上的「重新登录桌面版」"
+                                                                        if dead else "还没在桌面版登录过。点它卡片上的「登录桌面版」")
+                                  + "，登录一次以后就能一键切换"}
         soon = min((i["resets"] for i in info.values() if i["resets"]), default=None)
         return {"action": "wait", "kind": "wait", "target": None,
                 "reason": f"{accounts_text(len(cfg['accounts']))}都快用完了，{hhmm(soon)} 恢复"}
@@ -1985,7 +2063,7 @@ def recommend(cfg: dict, st: dict) -> dict:
 
 
 TICK_OWNED = ("desktop_org", "next_ping", "recommend", "interrupted", "resume_wait", "post_switch_warned",
-              "notified", "net_down_since")
+              "notified", "net_down_since", "desktop_dead")
 
 
 def _save_tick_state(cfg: dict, st: dict, notified0) -> None:
@@ -2026,17 +2104,38 @@ def desktop_logged_in():
     return bool(conf.get("lastKnownAccountUuid")) and any(conf.get(k) for k in TOKEN_KEYS)
 
 
-def check_after_switch(st: dict, app_up: bool) -> None:
-    """换号后 1～30 分钟内，桌面版如果变成了未登录（比如 Claude 更新后不认快照了），提醒一次怎么恢复。"""
+def check_after_switch(st: dict, app_up: bool, cfg: dict | None = None) -> None:
+    """换号后 1～30 分钟内检查桌面版有没有真的登上，没有就提醒一次怎么办。
+
+    - 变成了未登录（比如 Claude 更新后不认快照了）：提示可以回到换号前的登录；
+    - 又登成了别的号：多半是切过去的那个号桌面版登录失效了（大约 4 周到期），Claude 让你重新登录，
+      浏览器里还登录着别的号，你就以那个号继续了。记下来：面板上它的按钮变成「重新登录桌面版」，自动换号也跳过它。
+    """
     ls = st.get("last_switch") or {}
-    at = ls.get("at") or 0
+    at, to = ls.get("at") or 0, ls.get("to")
     if not app_up or not (60 < now() - at < 30 * 60) or st.get("post_switch_warned") == at:
         return
     if desktop_logged_in() is False:
         notify("Claude 重启后是未登录状态。如果登录页一直不消失，运行 cduo restore latest 回到换号前的登录。",
                "换号可能没成功")
-        log(f"post-switch check: desktop is logged out after switching to {ls.get('to')}")
+        log(f"post-switch check: desktop is logged out after switching to {to}")
         st["post_switch_warned"] = at
+        return
+    cfg = cfg or load_config()
+    uid = desktop_account_uuid()
+    acct = next((a for a in cfg["accounts"] if a["name"] == to), None)
+    # 比账号 uuid，不比 current_desktop_profile：同一个账号的不同组织刚切过去时，组织提示可能还没更新
+    want = (acct or {}).get("account_uuid") or (read_json(profile_dir(to) / "meta.json", {}) or {}).get("account_uuid") \
+        if to else None
+    if acct and uid and want and uid != want:
+        now_on = current_desktop_profile(cfg, st)
+        st.setdefault("desktop_dead", {})[to] = at
+        st["post_switch_warned"] = at
+        notify(f"{lbl(cfg, to)} 的桌面版登录过期了，Claude 要重新登录，而浏览器里登录着别的学校账号，SSO 就把它带了进来。"
+               f"点这里重新登录：会开一个全新的空白浏览器窗口来登录，不会再被带跑。",
+               f"没切到 {lbl(cfg, to)}", kind="desktop_login", target=to)
+        log(f"post-switch check: switched to {to} but the desktop is on {now_on or uid[:8]}; "
+            f"{to}'s desktop login looks expired")
 
 
 def _notify_once(st: dict, key: str, msg: str, title: str, kind: str = "info", target=None) -> None:
@@ -2222,6 +2321,9 @@ def tick(cfg: dict, verbose: bool = False, allow_ping: bool = True) -> dict:
         idle_next.sort(key=lambda n: 0 if n == st.get("desktop_current") else 1)
         st["next_ping"] = {"at": due if enabled else None, "why": why,
                            "name": acct["name"] if acct else (idle_next[0] if idle_next else None)}
+        app_up = bool(desktop_pids())
+        check_after_switch(st, app_up, cfg)
+        cleanup_sso_profiles()
         rec = recommend(cfg, st)
         st["recommend"] = rec
         mode = cfg.get("auto_switch", "notify")
@@ -2230,8 +2332,6 @@ def tick(cfg: dict, verbose: bool = False, allow_ping: bool = True) -> dict:
         st["interrupted"] = [{"session": i["session"], "title": i["title"]} for i in inter]
         cur_u = effective_util(st["accounts"].get(cur, {})) if cur else None
         exhausted = bool(inter) or (cur_u is not None and cur_u >= 99.5)
-        app_up = bool(desktop_pids())
-        check_after_switch(st, app_up)
         plan = None   # {"do": "switch"/"resume", "target", "items", "why": "limit"/"expiring"/"quiet"}
         # 撞上额度自动换号：「自动换号」模式本来就会；「快用完提醒」模式由 auto_switch_on_limit 决定（默认开）
         limit_auto = mode == "idle" or (mode == "notify" and cfg.get("auto_switch_on_limit", True))
@@ -2622,7 +2722,7 @@ def pick_target(cfg: dict, st: dict, exclude=None, max_util: float = 90, allow_t
     c = []
     for a in cfg["accounts"]:
         n = a["name"]
-        if n == exclude or not has_profile(n):
+        if n == exclude or not can_switch_to(n, st):
             continue
         u = st["accounts"].get(n, {})
         eu, dr = decision_util(u), decision_resets(u)
@@ -2691,6 +2791,8 @@ def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool =
     if not has_profile(target):
         die(f"{target} 还没有桌面版登录快照。先在桌面版登录它，然后运行 cduo capture {target}")
     st = load_state()
+    if desktop_login_dead(target, st) and not force:
+        die(f"{lbl(cfg, target)} 的桌面版登录失效了，切过去也要重新登录。先运行 cduo login-desktop {target}")
     cur = current_desktop_profile(cfg, st)
     if cur == target and not force:
         print(f"桌面版已经是 {lbl(cfg, target)}")
@@ -3301,6 +3403,7 @@ def cmd_status(args, cfg):
                                     "weekly_scope": u.get("weekly_scope"),
                                     "eta": eta_of(v), "prewarm": a.get("prewarm", True), "ping_fail": fail,
                                     "has_profile": has_profile(a["name"]),
+                                    "desktop_dead": desktop_login_dead(a["name"], st),
                                     "desktop_current": st.get("desktop_current") == a["name"],
                                     "last_ping": u.get("last_ping"),
                                     "login_expires_at": u.get("login_expires_at")})
@@ -3330,7 +3433,9 @@ def cmd_status(args, cfg):
                 bar += f"  {C['y']}按现在的速度约 {hhmm(eta)} 用完{C['r']}"
             if u.get("weekly_util") is not None and (u["weekly_util"] or u.get("weekly_scope")):
                 bar += f"  {C['d']}本周{(' ' + u['weekly_scope'] + ' ') if u.get('weekly_scope') else ''}已用 {u['weekly_util']:.0f}%{C['r']}"
-        prof = "" if has_profile(a["name"]) else f"  {C['y']}(还没在桌面版登录：cduo login-desktop {a['name']}){C['r']}"
+        prof = ("" if can_switch_to(a["name"], st) else
+                f"  {C['y']}(" + ("桌面版登录失效了" if has_profile(a["name"]) else "还没在桌面版登录")
+                + f"：cduo login-desktop {a['name']}){C['r']}")
         if not a.get("prewarm", True):
             prof += f"  {C['d']}(不参与预热){C['r']}"
         print(f" {mark} {(a.get('label') or a['name']):<8} {bar}{prof}")
@@ -3364,7 +3469,7 @@ def cmd_switch(args, cfg):
             target = rec["target"]
         else:
             cur = current_desktop_profile(cfg, st)
-            others = [a["name"] for a in cfg["accounts"] if a["name"] != cur and has_profile(a["name"])]
+            others = [a["name"] for a in cfg["accounts"] if a["name"] != cur and can_switch_to(a["name"], st)]
             if not others:
                 die("没有可切换的另一个账号（需要先保存桌面登录快照）")
             # 号多的时候"另一个号"不止一个：和自动换号同一个规则，挑还有余量、最早刷新的那个
@@ -3724,7 +3829,8 @@ def cmd_ping(args, cfg):
 def cmd_sync(args, cfg):
     s = sync_sessions(dry=args.dry_run, verbose=True)
     print(("（预演）" if args.dry_run else "") +
-          f"{s['folders']} 个账号/组织文件夹；新增 {s['copied']}，更新 {s['updated']}，跳过已删除 {s['skipped_deleted']}")
+          f"{s['folders']} 个账号/组织文件夹；新增 {s['copied']}，更新 {s['updated']}，"
+          f"删掉别处已删除的 {s['removed']}")
 
 
 def cmd_tick(args, cfg):
@@ -4202,6 +4308,91 @@ def sso_browser_check(cfg: dict, a: dict) -> str | None:
     return name0
 
 
+# ── 桌面版的 SSO 用一个全新的浏览器资料登录 ──
+# 桌面版重新登录时走系统登录（ASWebAuth），由默认浏览器接手。Chromium 系的浏览器（ego lite、Chrome…）
+# 会把它放进「最后用过的那个资料（profile）」里打开。平时用的资料里学校 SSO 登录着别的号，
+# SSO 就会直接用那个号放行，在 Claude 里点「退出登录」也没用（退出的只是 Claude，浏览器里的 SSO 还在），于是来回跳。
+# 所以登录前先在默认浏览器里开一个全新的资料窗口：它成了最后用过的资料，登录页就在这个空资料里打开，没有任何账号和缓存。
+
+CHROMIUM_DATA_DIRS = {"com.citrolabs.ego.lite": "Citro Labs/ego lite", "com.google.Chrome": "Google/Chrome",
+                      "com.microsoft.edgemac": "Microsoft Edge", "com.brave.Browser": "BraveSoftware/Brave-Browser",
+                      "org.chromium.Chromium": "Chromium", "com.vivaldi.Vivaldi": "Vivaldi"}
+SSO_PROFILE_PREFIX = "Cduo Login"
+
+
+def app_bundle_id(app: str) -> str:
+    try:
+        with open(pathlib.Path(app) / "Contents/Info.plist", "rb") as f:
+            return plistlib.load(f).get("CFBundleIdentifier", "")
+    except Exception:
+        return ""
+
+
+def chromium_running(data_dir: pathlib.Path) -> bool:
+    """这个用户数据目录的浏览器在不在跑（看 SingletonLock 里记的进程号）。"""
+    lock = data_dir / "SingletonLock"
+    if not os.path.lexists(lock):
+        return False
+    try:
+        pid = int(os.readlink(lock).rpartition("-")[2])
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def open_clean_sso_window(a: dict) -> str | None:
+    """在默认浏览器里开一个全新资料的窗口，接下来桌面版的 SSO 登录在这里进行。返回浏览器名，做不到返回 None。"""
+    app = default_browser_path()
+    if not app or app_bundle_id(app) not in CHROMIUM_DATA_DIRS:
+        return None
+    CDUO.mkdir(parents=True, exist_ok=True)
+    page = CDUO / "sso-login.html"
+    who = html.escape(a.get("email") or a["name"])
+    page.write_text(f"""<!doctype html><meta charset="utf-8"><title>Cduo 登录窗口</title>
+<body style="font:16px -apple-system,sans-serif;max-width:560px;margin:80px auto;line-height:1.7;color:#222">
+<h2>这是一个全新的空白浏览器资料</h2>
+<p>这里没有登录过任何账号，学校 SSO 不会自动用别的号放行。</p>
+<p>回到 Claude，用 <b>{who}</b> 登录。登录页会在这个资料里打开。</p>
+<p>在 Claude 里点登录之前，<b>不要再点 {html.escape(pathlib.Path(app).stem)} 的其他窗口</b>。登录完可以关掉这个窗口。</p>
+</body>""", encoding="utf-8")
+    prof = f"{SSO_PROFILE_PREFIX} {int(now())}"
+    r = subprocess.run(["open", "-na", app, "--args", f"--profile-directory={prof}", "--no-first-run",
+                        "--no-default-browser-check", page.as_uri()], capture_output=True)
+    if r.returncode != 0:
+        return None
+    log(f"sso: opened a clean profile window ({prof}) in {pathlib.Path(app).stem} for {a['name']}")
+    return pathlib.Path(app).stem
+
+
+def cleanup_sso_profiles() -> None:
+    """浏览器没在跑时，删掉以前登录用过的临时资料（目录和 Local State 里的记录）。"""
+    for rel in CHROMIUM_DATA_DIRS.values():
+        d = pathlib.Path.home() / "Library/Application Support" / rel
+        try:
+            olds = [x for x in d.glob(SSO_PROFILE_PREFIX + " *") if x.is_dir()] if d.is_dir() else []
+            if not olds or chromium_running(d):
+                continue
+            names = {x.name for x in olds}
+            ls_path = d / "Local State"
+            ls = read_json(ls_path, None)
+            if isinstance(ls, dict) and isinstance(ls.get("profile"), dict):
+                pr = ls["profile"]
+                for k in names:
+                    (pr.get("info_cache") or {}).pop(k, None)
+                for key in ("profiles_order", "last_active_profiles"):
+                    if isinstance(pr.get(key), list):
+                        pr[key] = [x for x in pr[key] if x not in names]
+                if pr.get("last_used") in names:
+                    pr["last_used"] = "Default"
+                write_json(ls_path, ls, indent=None)
+            for x in olds:
+                shutil.rmtree(x, ignore_errors=True)
+            log(f"sso: removed {len(olds)} old login profile(s) from {rel}")
+        except Exception as e:
+            log(f"sso: cleanup in {rel} failed: {e}")
+
+
 def desktop_login_flow(cfg: dict, a: dict, st: dict) -> None:
     """让桌面版登录某个号并保存快照（之后就能一键切换到它）。"""
     uid = desktop_account_uuid()
@@ -4210,7 +4401,18 @@ def desktop_login_flow(cfg: dict, a: dict, st: dict) -> None:
         cmd_capture(argparse.Namespace(name=a["name"], force=False, detached=False), cfg)
         return
     print(f"\n接下来在桌面版登录【{a['name']}】（{a.get('email') or '它的账号'}）。")
-    browser0 = sso_browser_check(cfg, a)
+    cleanup_sso_profiles()
+    browser0 = None
+    clean = False
+    if sso_peers(cfg, a):
+        name = open_clean_sso_window(a)
+        if name:
+            clean = True
+            print(f"已经在 {name} 里开了一个全新的空白资料窗口（没有任何登录记录）。Claude 的 SSO 登录页会在这个窗口的资料里打开，"
+                  f"浏览器里登录着的其他学校账号不会再被自动带进来。")
+            print(f"{C['y']}在 Claude 里点登录之前，不要再点 {name} 的其他窗口。{C['r']}")
+        else:
+            browser0 = sso_browser_check(cfg, a)
     cur = current_desktop_profile(cfg, st)
     if uid and not cur:
         print("桌面版当前登录的账号不属于 Cduo 管理的号。")
@@ -4229,8 +4431,15 @@ def desktop_login_flow(cfg: dict, a: dict, st: dict) -> None:
             print(f"Claude 里登录的不是【{a['name']}】（{a.get('email')}）"
                   + (f"，而是【{lbl(cfg, other)}】" if other else "") + "。")
             if other and other in sso_peers(cfg, a):
-                print(f"多半是默认浏览器（{default_browser_name() or '?'}）里还登录着【{lbl(cfg, other)}】的 SSO 账号。"
-                      f"换个默认浏览器，或在浏览器里退出那个账号后再试。")
+                print(f"多半是默认浏览器（{default_browser_name() or '?'}）里还登录着【{lbl(cfg, other)}】的 SSO 账号，"
+                      f"在 Claude 里点「退出登录」只退出 Claude，浏览器里的 SSO 还在，所以会来回跳。")
+                if clean:
+                    print("刚开的空白资料窗口没接住登录页。")
+                    clean = False
+                    browser0 = sso_browser_check(cfg, a)
+                elif open_clean_sso_window(a):
+                    clean = True
+                    print("已经重新开了一个空白资料窗口，在 Claude 里点登录之前别再点浏览器的其他窗口。")
             # 登进来的号已经有快照，丢掉这次登录没有损失，可以直接重来
             if other and has_profile(other) and ask("让 Claude 再以未登录状态打开一次？(y/n)", "y") == "y":
                 _foreign_login_reset(cfg)

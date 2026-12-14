@@ -145,7 +145,9 @@ struct Acct: Identifiable, Equatable {
     var prewarm = true
     var pingFailKind: String? = nil, pingRetryAt: Double? = nil
     var loginExpiresAt: Double? = nil      // 登录几点到期（学校、企业账号有最长期限，到期要重新登录）
+    var desktopDead = false                // 切过去后桌面版没登上：它的桌面版登录过期了，要重新登录
     var display: String { label.isEmpty ? name : label }
+    var canSwitch: Bool { hasProfile && !desktopDead }
 }
 
 /// 「12 分钟」「2 小时」：过去了多久
@@ -422,7 +424,8 @@ final class Model: ObservableObject {
                         weeklyResetsAt: $0["weekly_resets_at"] as? Double, weeklyScope: $0["weekly_scope"] as? String,
                         prewarm: $0["prewarm"] as? Bool ?? true,
                         pingFailKind: pf?["kind"] as? String, pingRetryAt: pf?["retry_at"] as? Double,
-                        loginExpiresAt: $0["login_expires_at"] as? Double)
+                        loginExpiresAt: $0["login_expires_at"] as? Double,
+                        desktopDead: $0["desktop_dead"] as? Bool ?? false)
         }
         netDownSince = j["net_down_since"] as? Double
         updated = j["updated"] as? Double
@@ -960,12 +963,13 @@ struct AccountRow: View {
     /// 需要你动手的推荐（快用完、要登录）用橙色强调；「快到期，可以先用」只轻轻提示一下
     var urgent: Bool { recommended && (m.recUrgent || m.recAction == "need_login") }
     var used: Double? { a.util ?? a.staleUtil }
-    var warn: Bool { a.util == nil || !a.hasProfile }
+    var warn: Bool { a.util == nil || !a.canSwitch }
 
     var subtitle: String {
         var parts: [String] = []
         if a.util == nil { parts.append(acctErrorText(a)) }
         else if !a.hasProfile { parts.append("还没在桌面版登录") }
+        else if a.desktopDead { parts.append("桌面版登录过期了") }
         else { parts.append(a.running ? "\(hhmm(a.resetsAt)) 刷新" : "满额 · 未开始计时") }
         if let w = a.weekly, w >= 1 { parts.append("本周剩 \(remainingText(w))%") }
         if let u = m.usage?.acct(a.name), u.d7 > 0 { parts.append("近 7 天 \(fmtTokens(u.d7))") }
@@ -1020,6 +1024,10 @@ struct AccountRow: View {
             Button { openInTerminal("login-desktop \(a.name)") } label: { Label("登录桌面版", systemImage: "person.crop.circle.badge.plus") }
                 .buttonStyle(GlassButtonStyle(tint: urgent ? .orange : nil))
                 .help("在 Claude 桌面版里登录这个号一次，之后就能一键切换")
+        } else if a.desktopDead {
+            Button { openInTerminal("login-desktop \(a.name)") } label: { Label("重新登录桌面版", systemImage: "person.crop.circle.badge.exclamationmark") }
+                .buttonStyle(GlassButtonStyle(tint: .orange))
+                .help("上次切过去时 Claude 要求重新登录。会开一个全新的空白浏览器窗口来登录，不会被浏览器里已登录的其他学校账号带跑")
         } else {
             Button { m.requestSwitch(a.name) } label: { Label("切换", systemImage: "arrow.left.arrow.right") }
                 .buttonStyle(GlassButtonStyle(tint: urgent ? .orange : nil))
@@ -2427,6 +2435,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         c.title = title; c.body = body
         if kind.hasPrefix("suggest"), let t = target { c.categoryIdentifier = "SUGGEST"; c.userInfo = ["target": t] }
         if kind == "login", let t = target { c.userInfo = ["login": t] }      // 点通知：打开「终端」依次重新登录
+        if kind == "desktop_login", let t = target { c.userInfo = ["desktopLogin": t] }   // 点通知：打开「终端」重新登录桌面版
         if quiet { c.interruptionLevel = .passive }   // 不响铃、不弹横幅，只进通知中心
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
@@ -2449,6 +2458,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             }
         } else if let names = info["login"] as? String, response.actionIdentifier != UNNotificationDismissActionIdentifier {
             DispatchQueue.main.async { openLogin(names.split(separator: " ").map(String.init)) }
+        } else if let n = info["desktopLogin"] as? String, response.actionIdentifier != UNNotificationDismissActionIdentifier {
+            DispatchQueue.main.async { openInTerminal("login-desktop '" + n.replacingOccurrences(of: "'", with: "'\\''") + "'") }
         } else if let t = info["target"] as? String,
            response.actionIdentifier == "SWITCH" || response.actionIdentifier == UNNotificationDefaultActionIdentifier {
             DispatchQueue.main.async { self.model.startSwitch(t) }
