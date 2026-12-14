@@ -220,7 +220,12 @@ creds("A", 3600, "tokA")
 sent = []
 real_notify = m.notify
 m.notify = lambda msg, title="Cduo", kind="info", target=None: sent.append((title, msg, kind, target))
-stn = {"accounts": {"A": {"ok": True, "login_expires_at": time.time() + 30 * 3600},
+import datetime as _dt
+tomorrow_noon = _dt.datetime.combine(_dt.date.today() + _dt.timedelta(days=1), _dt.time(12, 0)).timestamp()
+ok([m.day_hhmm(x) for x in (time.time(), tomorrow_noon)] == [f"今天 {_dt.datetime.now():%H:%M}", "明天 12:00"]
+   and m.day_hhmm(tomorrow_noon + 3 * 86400).endswith("日 12:00") and m.day_hhmm(tomorrow_noon + 3 * 86400).count("12:00") == 1,
+   f"login times read 今天/明天/X月X日 HH:MM once: {m.day_hhmm(tomorrow_noon)} {m.day_hhmm(tomorrow_noon + 3 * 86400)}")
+stn = {"accounts": {"A": {"ok": True, "login_expires_at": tomorrow_noon},
                     "B": {"ok": False, "error_kind": "login", "error": "登录到期，要重新登录"}}}
 m.login_notices(cfg, stn)
 ok(len(sent) == 2 and sent[0][0] == "B 的登录失效了" and sent[0][2:] == ("login", "B")

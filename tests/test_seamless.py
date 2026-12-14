@@ -133,12 +133,33 @@ m.wait_idle = scripted([False]); m.running_sessions = lambda c: BUSY
 ok(m.wait_before_switch(cfg, max_wait=0.3) is None, "can't resume → never interrupt, give up after max_wait")
 m.wait_idle = scripted([False, True]); m.running_sessions = lambda c: []
 ok(m.wait_before_switch(cfg, max_wait=5) == [], "can't resume → old behaviour: wait until it stops")
+# 但你手动点的换号不能一直等下去：到点照样打断，任务停在那里，切过去后自己发「继续」
+m.wait_idle = scripted([False]); m.running_sessions = lambda c: BUSY; seen_busy.clear()
+ok(m.wait_before_switch(cfg, max_wait=900, manual=True, on_busy=on_busy) == BUSY and seen_busy[0][1],
+   f"can't resume, manual switch → still interrupted on time, with a deadline shown: {seen_busy}")
 m.menubar_can_resume = lambda: True
 cfg["auto_resume"] = False
 m.wait_idle = scripted([False]); m.running_sessions = lambda c: BUSY
 ok(m.wait_before_switch(cfg, max_wait=0.3) is None, "auto_resume off → never interrupt")
 cfg["auto_resume"] = True
 ok(m.wait_before_switch(cfg, interrupt=False, max_wait=0.3) is None, "interrupt=False → never interrupt")
+
+ok(m.wait_before_switch(cfg, interrupt=False, max_wait=0.3, manual=True) is None, "interrupt=False → never, even when manual")
+
+# 点了「立即切换」：不再等，马上返回还在跑的任务，标记用掉就删
+def now_clicked(cfg_, quiet=12, max_wait=900, user_idle=0):
+    m.wait_idle.last_reason = "now" if m.SWITCH_NOW.exists() else "busy"
+    return False
+now_clicked.last_reason = ""
+m.menubar_can_resume = lambda: False
+m.wait_idle = now_clicked; m.running_sessions = lambda c: BUSY; m.SWITCH_NOW.touch()
+t0 = time.time(); got = m.wait_before_switch(cfg, max_wait=900)
+ok(got == BUSY and time.time() - t0 < 2 and not m.SWITCH_NOW.exists(), f"switch-now ends the wait right away: {got}")
+m.menubar_can_resume = lambda: True
+m.wait_idle = real_wait_idle; m.SWITCH_NOW.touch()
+t0 = time.time(); r = m.wait_idle(cfg, max_wait=30)
+ok(r is False and m.wait_idle.last_reason == "now" and time.time() - t0 < 2, "the real idle wait notices switch-now")
+m.SWITCH_NOW.unlink()
 
 # 认不出是哪个会话在写：不敢打断
 m.wait_idle = scripted([False]); m.running_sessions = lambda c: []
@@ -171,6 +192,19 @@ ok(any("1 个任务在跑" in msg for _, msg in notes) and any("续上 1 个" in
 tm = (m.load_state().get("last_switch") or {}).get("timing") or {}
 ok({"wait", "quit", "files", "sync"} <= set(tm), f"timing recorded per step: {tm}")
 ok("switch timing:" in (H/"logs"/"cduo.log").read_text(), "timing line in the log")
+
+# 没有辅助功能授权：手动换号照样到点打断，但不排续上队列（发不出去），通知里说清要自己发「继续」
+kw = {}
+m.wait_before_switch = lambda *a, **k: kw.update(k) or [dict(b) for b in BUSY]
+m.menubar_can_resume = lambda: False; notes.clear()
+m.RESUME_Q.unlink(missing_ok=True); cur["name"] = "B"
+m.do_switch(cfg, "A", after_turn=True)
+ok(kw.get("manual") is True, f"a switch from the panel counts as manual: {kw}")
+ok(not m.load_resume_q()["items"], "can't resume → nothing queued")
+ok(any("「大重构」" in msg and "继续" in msg for _, msg in notes) and not any("自动续上" in msg for _, msg in notes),
+   f"notifications name the cut task and say to send 继续: {notes}")
+m.menubar_can_resume = lambda: True; cur["name"] = "A"
+st = m.load_state(); st["desktop_current"] = "B"; m.save_state(st)      # 回到这一段之前的样子，后面的用例接着用
 
 # 安静时提前换：等不到安静就悄悄放弃，不弹「切换取消」
 cur["name"] = "B"; notes.clear()

@@ -297,6 +297,7 @@ final class Model: ObservableObject {
     @Published var switchBusy: [String] = []        // 换号前还在跑的任务
     @Published var switchUntil: Double? = nil       // 最晚这个时间打断它们（换号后续上）
     @Published var switchTool = false               // 有工具正执行到一半，多等一会儿
+    @Published var switchResume = true              // 换号后能替你发「继续」（有辅助功能授权）；不能就要自己发
     @Published var mode = "notify"
     @Published var threshold = 95.0
     @Published var prewarm = true
@@ -443,6 +444,7 @@ final class Model: ObservableObject {
         switchBusy = sw?["busy"] as? [String] ?? []
         switchUntil = sw?["until"] as? Double
         switchTool = sw?["tool"] as? Bool ?? false
+        switchResume = sw?["resume"] as? Bool ?? true
         interrupted = (j["interrupted"] as? [[String: Any]] ?? []).map { $0["title"] as? String ?? "" }
         let rw = j["resume_wait"] as? [String: Any]
         waitUntil = rw == nil ? nil : (rw?["until"] as? Double ?? 0)
@@ -521,8 +523,14 @@ final class Model: ObservableObject {
         guard let u = switchUntil else { return "\(what)，等它们停下就切到 \(display(to))" }
         let t = DateFormatter(); t.dateFormat = "HH:mm:ss"
         let when = t.string(from: Date(timeIntervalSince1970: u))
-        return switchTool ? "\(what)，有命令正执行到一半，最多等到 \(when)，之后切到 \(display(to))，并自动续上"
-                          : "\(what)，最多等到 \(when)，之后切到 \(display(to))，并自动续上"
+        let after = switchResume ? "并自动续上" : "被打断的任务切过去后发一句「继续」"
+        return switchTool ? "\(what)，有命令正执行到一半，最多等到 \(when)，之后切到 \(display(to))，\(after)"
+                          : "\(what)，最多等到 \(when)，之后切到 \(display(to))，\(after)"
+    }
+
+    /// 「立即切换」：不再等，cduo 看到这个标记就马上打断还在跑的任务、换号
+    func switchNow() {
+        FileManager.default.createFile(atPath: cduoDir + "/.switch-now", contents: Data())
     }
 
     func startSwitch(_ name: String) {
@@ -1586,7 +1594,8 @@ struct MainView: View {
 
     @ViewBuilder var status: some View {
         if let to = m.switchingTo {
-            Banner(icon: "arrow.triangle.2.circlepath", text: m.switchText(to), color: .accentColor)
+            Banner(icon: "arrow.triangle.2.circlepath", text: m.switchText(to), color: .accentColor,
+                   actionTitle: m.switchPhase == "waiting" ? "立即切换" : nil, action: { m.switchNow() })
         } else if let t = m.resuming {
             Banner(icon: "play.circle.fill", text: "正在续上被额度打断的任务「\(t.isEmpty ? "会话" : t)」…", color: .accentColor)
         } else if let since = m.netDownSince {

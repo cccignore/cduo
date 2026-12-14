@@ -1239,16 +1239,23 @@ def user_away(seconds: float) -> bool:
     return ui is None or ui >= seconds
 
 
+SWITCH_NOW = CDUO / ".switch-now"      # 菜单栏上点了「立即切换」：换号前的等待马上结束
+
+
 def wait_idle(cfg: dict, quiet: int = 12, max_wait: int = 900, user_idle: float = 0) -> bool:
     """等桌面版的 Claude Code 会话安静下来：连续两次检查都超过 quiet 秒没写记录。
 
     user_idle>0 时，还要等你这么多秒没碰键盘鼠标（自动换号用：别在你打字时把 App 关掉）。
     会话列表每 30 秒重扫一次，中间只看这些文件的修改时间。
-    超时返回 False，原因记在 wait_idle.last_reason（"busy" = Claude 在忙，"user" = 你在用电脑）。
+    超时返回 False，原因记在 wait_idle.last_reason（"busy" = Claude 在忙，"user" = 你在用电脑，
+    "now" = 你在菜单栏点了「立即切换」）。
     """
     t0, calm, files, listed = now(), 0, None, 0.0
     wait_idle.last_reason = ""
     while now() - t0 < max_wait:
+        if SWITCH_NOW.exists():
+            wait_idle.last_reason = "now"
+            return False
         if now() - listed > 30:
             files, listed = desktop_activity_files(cfg), now()
         newest = _newest_any_transcript(cfg) if files is None else _newest_mtime(files)
@@ -1270,7 +1277,7 @@ def wait_user_idle(seconds: float, max_wait: float) -> bool:
     """等你 seconds 秒没碰键盘鼠标，最多等 max_wait 秒。"""
     t0 = now()
     while now() - t0 < max_wait:
-        if user_away(seconds):
+        if user_away(seconds) or SWITCH_NOW.exists():
             return True
         time.sleep(2)
     return user_away(seconds)
@@ -1373,18 +1380,25 @@ def running_sessions(cfg: dict) -> list:
 
 
 def wait_before_switch(cfg: dict, user_idle: float = 0, interrupt: bool = True, max_wait: float = 900,
-                       on_busy=None):
+                       on_busy=None, manual: bool = False):
     """换号重启前的等待。返回要在重启后续上的会话列表（[] 表示已经安静、没有要续上的）；放弃时返回 None。
 
     1. 最多等 SWITCH_WAIT 秒让 Claude 自己停下（一半的换号 23 秒内就能等到）。
     2. 还在跑：有工具执行到一半的，再多等 TOOL_WAIT 秒（模型生成到一半被打断是安全的，命令跑到一半不一定）。
     3. 然后打断：返回还在跑的会话，重启后由菜单栏逐个发一句续上的话。
-    不能打断时（interrupt=False，或者菜单栏没有辅助功能授权、没法续上）照旧等，最多 max_wait 秒。
+    续不上时（菜单栏没有辅助功能授权，或者关了自动续上）：你手动点的换号（manual）照样到点打断，
+    被打断的任务停在那里，切过去后自己发一句「继续」；自动换号照旧等它自己停，最多 max_wait 秒。
+    interrupt=False 时从不打断。
     user_idle>0 时，打断前还要等你这么多秒没碰键盘鼠标，不在你打字时重启。
+    菜单栏上点了「立即切换」（SWITCH_NOW）：不再等，马上返回还在跑的任务。
     on_busy(busy, until, tool)：把正在跑的任务和最晚的打断时间告诉菜单栏。
     """
     t0 = now()
-    can = interrupt and cfg.get("auto_resume", True) and menubar_can_resume()
+    can = interrupt and ((cfg.get("auto_resume", True) and menubar_can_resume()) or manual)
+
+    def right_now() -> list:
+        SWITCH_NOW.unlink(missing_ok=True)
+        return running_sessions(cfg)
 
     def told(busy, until, tool=False):
         if on_busy:
@@ -1398,25 +1412,33 @@ def wait_before_switch(cfg: dict, user_idle: float = 0, interrupt: bool = True, 
                 if not running_sessions(cfg):
                     return True
                 wait_idle.last_reason = "busy"
-            if now() >= end:
+            if now() >= end or wait_idle.last_reason == "now":
                 return False
             time.sleep(2)
 
     told(running_sessions(cfg), t0 + SWITCH_WAIT if can else None)
     if settled(min(SWITCH_WAIT, max_wait)):
         return []
+    if wait_idle.last_reason == "now":
+        return right_now()
     busy = running_sessions(cfg) if can and wait_idle.last_reason == "busy" else []
     if not busy:      # 不能打断、你在用电脑、或者认不出是哪个会话在写：照旧等它自己停
         rest = max_wait - (now() - t0)
-        return [] if rest > 0 and settled(rest) else None
+        if rest > 0 and settled(rest):
+            return []
+        return right_now() if wait_idle.last_reason == "now" else None
     if any(b["tool"] for b in busy):
         told(busy, now() + TOOL_WAIT, tool=True)
         if settled(TOOL_WAIT):
             return []
+        if wait_idle.last_reason == "now":
+            return right_now()
         busy = running_sessions(cfg) or busy
     if user_idle > 0 and not wait_user_idle(user_idle, max(0.0, max_wait - (now() - t0))):
         wait_idle.last_reason = "user"
         return None
+    if SWITCH_NOW.exists():
+        return right_now() or busy
     return busy
 
 
@@ -2030,9 +2052,10 @@ LOGIN_SOON = 2 * 86400     # 登录到期前这么久开始发通知提醒（面
 
 def day_hhmm(ts) -> str:
     """「今天 04:37」「明天 04:37」「1月6日 04:37」"""
-    d, today = dt.datetime.fromtimestamp(ts).date(), dt.date.today()
+    t = dt.datetime.fromtimestamp(ts)
+    d, today = t.date(), dt.date.today()
     pre = "今天 " if d == today else "明天 " if d == today + dt.timedelta(days=1) else f"{d.month}月{d.day}日 "
-    return pre + hhmm(ts)
+    return pre + f"{t:%H:%M}"
 
 
 def login_notices(cfg: dict, st: dict) -> None:
@@ -2686,12 +2709,17 @@ def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool =
         notify("Claude 的数据结构和 Cduo 认识的不一样，为免弄坏登录没有换号。运行 cduo doctor 看详情", "切换取消")
         die("没有换号：" + "；".join(problems))
     busy = []
+    # 换号后能不能替你发「继续」：要菜单栏有辅助功能授权，而且开着自动续上
+    can_resume = bool(cfg.get("auto_resume", True) and menubar_can_resume())
+    SWITCH_NOW.unlink(missing_ok=True)     # 上次留下的「立即切换」不算数
     if after_turn and desktop_pids():
-        phase("waiting")
-        log(f"switch→{target}: waiting for idle")
+        phase("waiting", resume=can_resume)
+        log(f"switch→{target}: waiting for idle" + ("" if can_resume else " (can't resume)"))
         busy = wait_before_switch(
             cfg, user_idle=user_idle, interrupt=interrupt and relaunch and not quiet, max_wait=max_wait,
-            on_busy=lambda titles, until, tool: phase("waiting", busy=titles, until=until, tool=tool))
+            manual=why == "manual",
+            on_busy=lambda titles, until, tool: phase("waiting", busy=titles, until=until, tool=tool,
+                                                      resume=can_resume))
         if busy is None:
             phase(None)
             why = "你一直在用电脑" if getattr(wait_idle, "last_reason", "") == "user" else "Claude 一直在回复"
@@ -2705,6 +2733,7 @@ def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool =
     to_resume = interrupted_now(cfg, load_state()) if resume and cfg.get("auto_resume", True) else []
     have = {i["session"] for i in to_resume}
     cut = [dict(b, error_uuid=f"busy:{b['session']}:{now():.0f}", at=now()) for b in busy if b["session"] not in have]
+    cut_titles = "、".join(f"「{b['title']}」" for b in cut[:3]) + (f" 等 {len(cut)} 个任务" if len(cut) > 3 else "")
     ver = desktop_app_version()
     seen = st.get("desktop_versions_ok") or []
     new_ver = bool(ver and seen and ver not in seen)   # Claude 更新后第一次换号
@@ -2712,8 +2741,11 @@ def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool =
     with file_lock("switch"):
         was_running = bool(desktop_pids())
         phase("restarting")
-        if cut:
+        if cut and can_resume:
             notify(f"还有 {len(cut)} 个任务在跑，重启后会自动续上。Claude 约 10 秒后回来", f"正在切换到 {T}")
+        elif cut:
+            notify(f"{cut_titles}还在跑，会被打断。Claude 约 10 秒后回来，在那个会话里发一句「继续」就能接着做",
+                   f"正在切换到 {T}")
         else:
             notify("Claude 会自动重启，约 10 秒", f"正在切换到 {T}")
         t = now()
@@ -2780,10 +2812,12 @@ def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool =
     resumable = relaunch and was_running
     if resumable and to_resume:
         queue_resume(to_resume, "switch")
-    if resumable and cut:
+    if resumable and cut and can_resume:
         queue_resume(cut, "busy")
-    n = (len(to_resume) + len(cut)) if resumable else 0
-    if n:
+    n = (len(to_resume) + (len(cut) if can_resume else 0)) if resumable else 0
+    if cut and not can_resume:
+        notify(f"{cut_titles}被打断了，点开那个会话发一句「继续」就能接着做" + tip, msg)
+    elif n:
         notify(f"Claude 打开后会自动续上 {n} 个被打断的任务" + tip, msg)
     elif quiet:
         notify("你不在电脑前、Claude 也没在跑，先换到额度多的号。点开原来的会话就能接着聊" + tip, msg)
